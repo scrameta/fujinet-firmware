@@ -1043,6 +1043,12 @@ void SystemManager::check_hardware_ver()
 #endif /* PINMAP_ESP32S3 */
 
 #if defined(BUILD_ATARI)
+#ifdef PINMAP_MEGAXE
+    // MegaXE is not a FujiNet v1 board and has neither SD card-detect nor a
+    // safe-reset button. Do not probe GPIO_NUM_NC using the v1 detection path.
+    _hardware_version = 1;
+    safe_reset_gpio = GPIO_NUM_NC;
+#else
     /*  Atari 8-Bit
         Check for pullup on IO12 (v1.6 and up), Check for
         pullup on IO14 (v1.1 and up), else v1.0
@@ -1087,6 +1093,7 @@ void SystemManager::check_hardware_ver()
         _hardware_version = 1;
         safe_reset_gpio = GPIO_NUM_NC;
     }
+#endif /* PINMAP_MEGAXE */
 
 #elif defined(BUILD_ADAM)
     /*  Coleco ADAM
