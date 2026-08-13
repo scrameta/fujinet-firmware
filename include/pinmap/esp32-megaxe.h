@@ -1,68 +1,48 @@
 #ifdef PINMAP_MEGAXE
 
-/* SD Card */
+/* The FPGA implements the SD-card-facing SPI device. No card-detect signal is
+ * required: FujiNet attempts to mount it during startup. */
 #define PIN_CARD_DETECT         GPIO_NUM_NC // fnSystem.h
 #define PIN_CARD_DETECT_FIX     GPIO_NUM_NC // fnSystem.h
 
-#define PIN_SD_HOST_CS          GPIO_NUM_5  // fnFsSD.cpp
-#define PIN_SD_HOST_MISO        GPIO_NUM_19
-#define PIN_SD_HOST_MOSI        GPIO_NUM_23
-#define PIN_SD_HOST_SCK         GPIO_NUM_18
+#define PIN_SD_HOST_CS          GPIO_NUM_5  // U34 pad 29, FPGA SPI CS
+#define PIN_SD_HOST_MISO        GPIO_NUM_19 // U34 pad 31, FPGA SPI MISO
+#define PIN_SD_HOST_MOSI        GPIO_NUM_23 // U34 pad 37, FPGA SPI MOSI
+#define PIN_SD_HOST_SCK         GPIO_NUM_18 // U34 pad 30, FPGA SPI SCK
 
 /* UART */
-//#define PIN_UART0_RX            GPIO_NUM_25  // fnUART.cpp
-//#define PIN_UART0_TX            GPIO_NUM_22
-//#define PIN_UART1_RX            GPIO_NUM_NC
-//#define PIN_UART1_TX            GPIO_NUM_NC
-//#define PIN_UART2_RX            GPIO_NUM_3
-//#define PIN_UART2_TX            GPIO_NUM_1
-#define PIN_UART0_RX            GPIO_NUM_3  // fnUART.cpp
-#define PIN_UART0_TX            GPIO_NUM_1
+#define PIN_UART0_RX            GPIO_NUM_3  // U34 pad 34, STM32 USART6 TX
+#define PIN_UART0_TX            GPIO_NUM_1  // U34 pad 35, STM32 USART6 RX
 #define PIN_UART1_RX            GPIO_NUM_NC
 #define PIN_UART1_TX            GPIO_NUM_NC
-#define PIN_UART2_RX            GPIO_NUM_25
-#define PIN_UART2_TX            GPIO_NUM_22
+// SIO signal names are from the Atari computer's perspective: its DATA_OUT is
+// FujiNet's receive input, and its DATA_IN is FujiNet's transmit output.
+#define PIN_UART2_RX            GPIO_NUM_22 // U34 pad 36, SIO DATA_OUT
+#define PIN_UART2_TX            GPIO_NUM_25 // U34 pad 10, SIO DATA_IN
 
-/* Buttons */
-//#define PIN_BUTTON_C            GPIO_NUM_NC
+/* Buttons (none are fitted on the MegaXE) */
+#define PIN_BUTTON_A            GPIO_NUM_NC
+#define PIN_BUTTON_B            GPIO_NUM_NC
+#define PIN_BUTTON_C            GPIO_NUM_NC
 
 /* LEDs */
 #define PIN_LED_WIFI            GPIO_NUM_NC // led.cpp
 #define PIN_LED_BUS             GPIO_NUM_NC
 
-// pins 12-15 are used to interface with the JTAG debugger
-// so leave them alone if we're using JTAG
-//#if !defined(JTAG)
-//#define PIN_LED_BT              GPIO_NUM_3
-//#else
 #define PIN_LED_BT              GPIO_NUM_NC
-//#endif
-
-/* C64 IEC Pins */
-// Reset line is available
-// #define IEC_HAS_RESET
-// #define PIN_IEC_RESET           GPIO_NUM_14
-#define PIN_IEC_ATN             GPIO_NUM_38
-#define PIN_IEC_CLK_IN          GPIO_NUM_39
-#define PIN_IEC_CLK_OUT         GPIO_NUM_40
-#define PIN_IEC_DATA_IN         GPIO_NUM_41
-#define PIN_IEC_DATA_OUT        GPIO_NUM_42
-#define PIN_IEC_SRQ             GPIO_NUM_2 // FujiLoaf
 
 /* Atari SIO Pins */
-#define PIN_INT                 GPIO_NUM_32 // sio.h
-#define PIN_PROC                GPIO_NUM_27
-#define PIN_CKO                 GPIO_NUM_4
-#define PIN_CKI                 GPIO_NUM_21
-#define PIN_MTR                 GPIO_NUM_35
-#define PIN_CMD                 GPIO_NUM_33
+#define PIN_INT                 GPIO_NUM_32 // U34 pad 8, SIO EXT INTERRUPT
+#define PIN_PROC                GPIO_NUM_27 // U34 pad 12, SIO PROCEED
+#define PIN_CKO                 GPIO_NUM_4  // U34 pad 26, SIO CLOCK_OUT
+#define PIN_CKI                 GPIO_NUM_21 // U34 pad 33, SIO CLOCK_IN
+#define PIN_MTR                 GPIO_NUM_35 // U34 pad 7, SIO MOTOR
+#define PIN_CMD                 GPIO_NUM_33 // U34 pad 9, SIO COMMAND
 
 /* Audio Output */
-#define PIN_DAC1                GPIO_NUM_26 //GPIO_NUM_NC
+#define PIN_DAC1                GPIO_NUM_26 // U34 pad 11, audio SIO
 
-#include "iec-common.h"
 #include "atari-common.h"
 #include "common.h"
 
 #endif /* PINMAP_MEGAXE */
-
