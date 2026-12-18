@@ -253,6 +253,15 @@ void systemBus::_sio_process_cmd()
         // reset counter if checksum was correct
         _command_frame_counter = 0;
 #endif
+#ifdef PINMAP_MEGAXE
+        if (_drivesDisabled
+            && tmpFrame.device() >= FUJI_DEVICEID_DISK
+            && tmpFrame.device() <= FUJI_DEVICEID_DISK_LAST)
+        {
+            fnLedManager.set(eLed::LED_BUS, false);
+            return;
+        }
+#endif /* PINMAP_MEGAXE */
         if (tmpFrame.device() == FUJI_DEVICEID_DISK && _fujiDev != nullptr && _fujiDev->boot_config)
         {
             _activeDev = &_fujiDev->bootdisk;
@@ -365,6 +374,19 @@ void systemBus::service()
     // Check for any messages in our queue (this should always happen, even if any other special
     // modes disrupt normal SIO handling - should probably make a separate task for this)
     _sio_process_queue();
+
+#ifdef PINMAP_MEGAXE
+    if (_sioDisabled)
+    {
+        size_t avail = _port ? _port->available() : 0;
+        if (avail > 0)
+        {
+            uint8_t dump[64];
+            _port->read(dump, avail > sizeof(dump) ? sizeof(dump) : avail);
+        }
+        return;
+    }
+#endif /* PINMAP_MEGAXE */
 
     bool is_motor_asserted = false;
     is_motor_asserted = motor_asserted();

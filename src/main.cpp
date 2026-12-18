@@ -510,6 +510,94 @@ void main_setup(int argc, char *argv[])
 
 #endif /* BUILD_S100*/
 
+#if defined(ESP_PLATFORM) && defined(PINMAP_MEGAXE) && !defined(ENABLE_CONSOLE)
+#include <strings.h>
+
+static void megaxe_handle_cmd(char *line)
+{
+    while (*line == ' ' || *line == '\t')
+        line++;
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t'))
+        line[--len] = '\0';
+
+    if (strncasecmp(line, "@FN ", 4) != 0)
+        return;
+
+    char *arg = line + 4;
+    while (*arg == ' ' || *arg == '\t')
+        arg++;
+
+    if (strcasecmp(arg, "SIO OFF") == 0)
+    {
+        SYSTEM_BUS.setSioDisabled(true);
+        fnDebugConsole.printf("@FN OK SIO=OFF\r\n");
+    }
+    else if (strcasecmp(arg, "SIO ON") == 0)
+    {
+        SYSTEM_BUS.setSioDisabled(false);
+        fnDebugConsole.printf("@FN OK SIO=ON\r\n");
+    }
+    else if (strcasecmp(arg, "DRIVES OFF") == 0)
+    {
+        SYSTEM_BUS.setDrivesDisabled(true);
+        fnDebugConsole.printf("@FN OK DRIVES=OFF\r\n");
+    }
+    else if (strcasecmp(arg, "DRIVES ON") == 0)
+    {
+        SYSTEM_BUS.setDrivesDisabled(false);
+        fnDebugConsole.printf("@FN OK DRIVES=ON\r\n");
+    }
+    else if (strcasecmp(arg, "STATUS") == 0)
+    {
+        fnDebugConsole.printf("@FN OK SIO=%s DRIVES=%s\r\n",
+                              SYSTEM_BUS.getSioDisabled() ? "OFF" : "ON",
+                              SYSTEM_BUS.getDrivesDisabled() ? "OFF" : "ON");
+    }
+    else if (strcasecmp(arg, "REBOOT") == 0)
+    {
+        fnDebugConsole.printf("@FN OK REBOOT\r\n");
+        fnDebugConsole.flushOutput();
+        fnSystem.reboot();
+    }
+    else
+    {
+        fnDebugConsole.printf("@FN ERR\r\n");
+    }
+}
+
+static void megaxe_uart_cmd_service()
+{
+    static char buf[64];
+    static size_t pos = 0;
+
+    while (fnDebugConsole.available() > 0)
+    {
+        int ch = fnDebugConsole.read();
+        if (ch < 0)
+            break;
+        if (ch == '\r' || ch == '\n')
+        {
+            if (pos > 0)
+            {
+                buf[pos] = '\0';
+                megaxe_handle_cmd(buf);
+                pos = 0;
+            }
+        }
+        else if (pos + 1 < sizeof(buf))
+        {
+            buf[pos++] = (char)ch;
+        }
+        else
+        {
+            /* Overlong line (noise) — drop until next newline. */
+            pos = 0;
+        }
+    }
+}
+#endif /* ESP_PLATFORM && PINMAP_MEGAXE && !ENABLE_CONSOLE */
+
 // Main high-priority service loop
 void fn_service_loop(void *param)
 {
@@ -563,6 +651,9 @@ void fn_service_loop(void *param)
     while (fnSystem.check_for_shutdown() == 0)
 #endif
     {
+#if defined(ESP_PLATFORM) && defined(PINMAP_MEGAXE) && !defined(ENABLE_CONSOLE)
+        megaxe_uart_cmd_service();
+#endif
 
         // Go service BT if it's active
 #ifdef BLUETOOTH_SUPPORT

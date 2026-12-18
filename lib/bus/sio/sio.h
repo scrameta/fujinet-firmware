@@ -272,6 +272,15 @@ public:
     bool shuttingDown = false;                                  // TRUE if we are in shutdown process
     bool getShuttingDown() { return shuttingDown; };
 
+#ifdef PINMAP_MEGAXE
+    bool _sioDisabled = false;
+    bool _drivesDisabled = false;
+    void setSioDisabled(bool disabled) { _sioDisabled = disabled; }
+    bool getSioDisabled() const { return _sioDisabled; }
+    void setDrivesDisabled(bool disabled) { _drivesDisabled = disabled; }
+    bool getDrivesDisabled() const { return _drivesDisabled; }
+#endif /* PINMAP_MEGAXE */
+
     sioCassette *getCassette() { return _cassetteDev; }
     sioPrinter *getPrinter() { return _printerdev; }
     sioCPM *getCPM() { return _cpmDev; }
