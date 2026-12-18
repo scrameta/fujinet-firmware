@@ -529,6 +529,11 @@ void systemBus::setup()
                       .deviceID(SIO_UART_DEVICE)
 #ifdef ESP_PLATFORM
                       .readTimeout(pdTICKS_TO_MS(200))
+#ifdef PINMAP_MEGAXE
+                      /* MegaXE wires ESP32 IO25 directly to SIO.DATA_IN with
+                       * no series diode alongside the FPGA's open-drain driver. */
+                      .openDrainTx(true)
+#endif /* PINMAP_MEGAXE */
 #endif /* ESP_PLATFORM */
                       .discardTimeout(0.01)
                       );

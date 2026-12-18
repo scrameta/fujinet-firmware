@@ -6,6 +6,7 @@
 #include <soc/uart_reg.h>
 #include <soc/gpio_sig_map.h>
 #include <hal/gpio_types.h>
+#include <hal/gpio_ll.h>
 #include <esp_rom_gpio.h>
 
 #define MAX_FLUSH_WAIT_TICKS 200
@@ -55,6 +56,14 @@ void ESP32UARTChannel::begin(const ChannelConfig& conf)
 
     uart_set_pin(_uart_num, controlPins.tx, controlPins.rx,
                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    if (conf.isTxOpenDrain && controlPins.tx >= 0)
+    {
+        /* Enable open-drain pad driver without disturbing UART GPIO-matrix
+         * output routing (gpio_set_direction would overwrite OUT_SEL with
+         * SIG_GPIO_OUT_IDX and disconnect the UART TX signal). */
+        gpio_ll_od_enable(GPIO_LL_GET_HW(GPIO_PORT_0), (gpio_num_t)controlPins.tx);
+    }
 
     uint32_t inv_mask = 0;
     if (conf.isTxInverted)
