@@ -1,85 +1,73 @@
 #ifdef BUILD_MAC
 #include "floppy.h"
+#include <esp_heap_caps.h>
 #include "../bus/mac/mac_ll.h"
+#include "../../include/debug.h"
 #include <cstring>
 
 #define NS_PER_BIT_TIME 125
 #define BLANK_TRACK_LEN 6400
 
-mediatype_t macFloppy::mount(FILE *f, const char *filename, uint32_t disksize, mediatype_t disk_type)
+// A 3.5" disk holds 400K a side whatever its image
+constexpr uint32_t BLOCKS_PER_SIDE = AppleGCRCodec::DISK35_400K_BYTES / MAC_BLOCK_SIZE;
+// track_pos counts two to a cylinder
+constexpr int LAST_TRACK_POS = (AppleGCRCodec::DISK35_CYLINDERS - 1) * 2;
+
+error_is_true macFloppy::mount(fnFile *fileh, const char *filename, uint32_t /*disksize*/,
+                               disk_access_flags_t access_mode, fujiHost *host)
 {
+  if (_media != nullptr)
+    unmount();
 
-  mediatype_t mt = MEDIATYPE_UNKNOWN;
-  // mediatype_t disk_type = MEDIATYPE_WOZ;
-
-  // Debug_printf("disk MOUNT %s\n", filename);
-
-  // Destroy any existing MediaType
-  if (_disk != nullptr)
+  // Opened before it is published: the bus task uses _media while an
+  // archive is still being unpacked
+  bool readOnly = !(access_mode & DISK_ACCESS_MODE_WRITE);
+  std::unique_ptr<FluxMedia> media =
+      Formats::open<FluxMedia>(filename, fileh, host, readOnly, _archiveEntry);
+  if (media == nullptr)
   {
-    delete _disk;
-    _disk = nullptr;
+    Debug_printf("\nMount of '%s' in the floppy drive failed\n", filename);
+    RETURN_ERROR_AS_TRUE();
   }
-
-  if (disk_type == MEDIATYPE_UNKNOWN)
-    disk_type = MediaType::discover_mediatype(filename);
-
-  _disk_size_in_blocks = disksize/512;
-
-  switch (disk_type)
-  {
-  case MEDIATYPE_MOOF:
-    Debug_printf("\nMounting Media Type MOOF");
-    // init();
-    device_active = (id() == '4');
-    _disk = new MediaTypeMOOF();
-    mt = ((MediaTypeMOOF *)_disk)->mount(f);
-    track_pos = 0;
-    old_pos = 2; // makde different to force change_track buffer copy
-    change_track(0); // initialize rmt buffer
-    change_track(1); // initialize rmt buffer
-    switch (_disk->num_sides)
-    {
-    case 1:
-      fnUartBUS.write('s');
-      fnUartBUS.write(track_pos | 128);
-      break;
-    case 2:
-      fnUartBUS.write('d');
-      fnUartBUS.write(track_pos | 128);
-    default:
-      break;
-    }
-    break;
-  case MEDIATYPE_DSK:
-    Debug_printf("\nMounting Media Type DSK for DCD");
-    device_active = true;
-    _disk = new MediaTypeDCD();
-    mt = ((MediaTypeDCD *)_disk)->mount(f);
-    MAC.add_dcd_mount(id());
-    break;
-  case MEDIATYPE_DC42:
-    Debug_printf("\nMounting Media Type DC42 for DCD");
-    device_active = true;
-    _disk = new MediaTypeDCD(0x54); // offset of image data in Disk Copy 4.2 file
-    mt = ((MediaTypeDCD *)_disk)->mount(f);
-    MAC.add_dcd_mount(id());
-    break;
-  // case MEDIATYPE_DSK:
-  //   Debug_printf("\nMounting Media Type DSK");
-  //   device_active = true;
-  //   _disk = new MediaTypeDSK();
-  //   mt = ((MediaTypeDSK *)_disk)->mount(f);
-  //   change_track(0); // initialize spi buffer
-  //   break;
-  default:
-    Debug_printf("\nMedia Type UNKNOWN - no mount in floppy.cpp");
-    device_active = false;
-    break;
-  }
-
-  return mt;
+  _media = std::move(media);
+  device_active = true;
+  insert_floppy();
+  RETURN_SUCCESS_AS_FALSE();
 }
+
+// Tell the Pico a disk is in the floppy drive
+void macFloppy::insert_floppy()
+{
+  _wcap_active = false;
+  _wcap_len = 0;
+  track_pos = 0;
+  old_pos = 2;     // make different to force change_track buffer copy
+  change_track(0); // initialize rmt buffer
+  change_track(1); // initialize rmt buffer
+  switch (flux().sideCount())
+  {
+  case 1:
+    SYSTEM_BUS.write((uint8_t)'s');
+    SYSTEM_BUS.write((uint8_t)(track_pos | 128));
+    _disk_inserted = true;
+    break;
+  case 2:
+    SYSTEM_BUS.write((uint8_t)'d');
+    SYSTEM_BUS.write((uint8_t)(track_pos | 128));
+    _disk_inserted = true;
+    break;
+  default:
+    break;
+  }
+  // MOOFs and read-only mounts stay write protected on the Pico
+  SYSTEM_BUS.write(static_cast<uint8_t>(isReadOnly() ? 'l' : 'u'));
+}
+
+uint32_t macFloppy::sizeInBlocks() const
+{
+  return _media != nullptr ? flux().sideCount() * BLOCKS_PER_SIDE : 0;
+}
+
 
 // void macFloppy::init()
 // {
@@ -137,18 +125,19 @@ DCDDATA       Communication channel from DCD device to Macintosh
 
 void macFloppy::unmount()
 {
-  // todo - check device type and call correct unmount()
-  // ((MediaTypeMOOF *)_disk)->unmount();
-  if (disktype() == mediatype_t::MEDIATYPE_MOOF)
-    ((MediaTypeMOOF *)_disk)->unmount();
-  else if (_disk != nullptr)
-    _disk->unmount();
-  if (_disk != nullptr)
-    free(_disk);
+  if (_media != nullptr)
+  {
+    _media->close();
+    _media.reset();
+  }
 
-  _disk = nullptr;
-
-  MAC.rem_dcd_mount(id());
+  // only once, and only if the Pico was told a disk was inserted
+  if (_disk_inserted)
+  {
+    floppy_ll.stop();
+    SYSTEM_BUS.write(static_cast<uint8_t>('r'));
+    _disk_inserted = false;
+  }
   device_active = false;
 }
 
@@ -167,9 +156,9 @@ int IRAM_ATTR macFloppy::step()
   {
     track_pos = 0;
   }
-  else if (track_pos > MAX_TRACKS - 2)
+  else if (track_pos > LAST_TRACK_POS)
   {
-    track_pos = MAX_TRACKS - 2;
+    track_pos = LAST_TRACK_POS;
   }
   // change_track(0);
   // change_track(1);
@@ -178,209 +167,110 @@ int IRAM_ATTR macFloppy::step()
 
 void macFloppy::update_track_buffers()
 {
+  if (device_active && _media != nullptr)
+    actReads = actReads + 1;
   change_track(0);
   change_track(1);
 }
 
+// copy the current cylinder into the RMT buffers unconditionally (after a
+// sector of it was rewritten)
+void macFloppy::reload_track_buffers()
+{
+  if (!device_active || _media == nullptr)
+    return;
+  for (int side = 0; side < 2; side++)
+  {
+    const FluxTrack *track = flux().track(track_pos / 2, flux().sideCount() == 1 ? 0 : side);
+    if (track != nullptr)
+      floppy_ll.copy_track(track->bits, side, track->byteCount, track->bitCount,
+                           NS_PER_BIT_TIME * flux().bitTiming());
+  }
+}
+
+#define WCAP_BYTES 16384 // 131072 bits: more than the longest track (74432 bits)
+
+void macFloppy::write_capture_data(const uint8_t *p, size_t n)
+{
+  if (!_wcap_active)
+  {
+    if (_wcap == nullptr)
+    {
+      _wcap = (uint8_t *)heap_caps_malloc(WCAP_BYTES, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+      if (_wcap == nullptr)
+      {
+        Debug_printf("\nFloppy write: no memory for capture buffer");
+        return;
+      }
+    }
+    _wcap_active = true;
+    _wcap_overflow = false;
+    _wcap_len = 0;
+    _wcap_side = floppy_ll.mac_headsel_val() ? 1 : 0; // SEL is steady through a write
+  }
+  if (_wcap_len + n > WCAP_BYTES)
+  {
+    _wcap_overflow = true;
+    n = WCAP_BYTES - _wcap_len;
+  }
+  memcpy(_wcap + _wcap_len, p, n);
+  _wcap_len += n;
+}
+
+void macFloppy::write_capture_end()
+{
+  if (!_wcap_active)
+    return;
+  _wcap_active = false;
+
+  Debug_printf("\nFloppy write: %u bytes captured at cyl %d side %d%s", (unsigned)_wcap_len,
+               track_pos / 2, _wcap_side, _wcap_overflow ? " (overflow)" : "");
+
+  if (_media == nullptr || isReadOnly())
+  {
+    Debug_printf("\nFloppy write: ignored (%s)", _media == nullptr ? "no disk" : "read-only");
+    return;
+  }
+
+  if (flux().writeBits(track_pos / 2, _wcap_side, 0, _wcap, _wcap_len * 8).is_success())
+    actWrites = actWrites + 1;
+  else
+    actErrors = actErrors + 1;
+  reload_track_buffers();
+}
+
 void IRAM_ATTR macFloppy::change_track(int side)
 {
-  int tp = track_pos + side;
-  int op = old_pos + side;
-
-  if (!device_active)
+  if (!device_active || _media == nullptr)
     return;
 
-  if (op == tp)
+  // a single-sided disk serves its one track whichever head is selected
+  int headSide = flux().sideCount() == 1 ? 0 : side;
+  if (old_pos == track_pos)
     return;
 
   // should only copy track data over if it's changed
-  if (((MediaTypeMOOF *)_disk)->trackmap(op) == ((MediaTypeMOOF *)_disk)->trackmap(tp))
+  const FluxTrack *track = flux().track(track_pos / 2, headSide);
+  if (flux().track(old_pos / 2, headSide) == track)
     return;
 
   // need to tell diskii_xface the number of bits in the track
   // and where the track data is located so it can convert it
-  if (((MediaTypeMOOF *)_disk)->trackmap(tp) != 255)
+  if (track != nullptr)
     floppy_ll.copy_track(
-        ((MediaTypeMOOF *)_disk)->get_track(tp),
+        track->bits,
         side,
-        ((MediaTypeMOOF *)_disk)->track_len(tp),
-        ((MediaTypeMOOF *)_disk)->num_bits(tp),
-        NS_PER_BIT_TIME * ((MediaTypeMOOF *)_disk)->optimal_bit_timing);
+        track->byteCount,
+        track->bitCount,
+        NS_PER_BIT_TIME * flux().bitTiming());
   else
     floppy_ll.copy_track(
         nullptr,
         side,
         BLANK_TRACK_LEN,
         BLANK_TRACK_LEN * 8,
-        NS_PER_BIT_TIME * ((MediaTypeMOOF *)_disk)->optimal_bit_timing);
+        NS_PER_BIT_TIME * flux().bitTiming());
   // Since the empty track has no data, and therefore no length, using a fake length of 51,200 bits (6400 bytes) works very well.
-}
-
-void macFloppy::dcd_status(uint8_t* payload)
-{
-   const uint8_t icon[] = {0b11111111, 0b11111110, 0b11111111, 0b11111111,
-                          0b11111111, 0b11111110, 0b11111111, 0b11111111,
-                          0b11111111, 0b11111110, 0b11111111, 0b11111111,
-                          0b11111111, 0b11111000, 0b00111111, 0b11111111,
-                          0b11111111, 0b11110000, 0b00011111, 0b11111111,
-                          0b11111110, 0b11100000, 0b00001110, 0b11111111,
-                          0b11111110, 0b11100000, 0b00001110, 0b11111111,
-                          0b11111000, 0b00000000, 0b00000000, 0b00011111,
-                          0b11111110, 0b11100000, 0b00001110, 0b11111111,
-                          0b11111110, 0b11100000, 0b00001110, 0b11111111,
-                          0b11111110, 0b11110000, 0b00011110, 0b11111111,
-                          0b11111000, 0b00111000, 0b00111000, 0b00111111,
-                          0b11110000, 0b00010011, 0b10010000, 0b00011111,
-                          0b11100000, 0b00000111, 0b11000000, 0b00001111,
-                          0b11100000, 0b00001111, 0b11100000, 0b00001111,
-                          0b00000000, 0b00001111, 0b11100000, 0b00000111,
-                          0b11100000, 0b00001111, 0b11100000, 0b00001111,
-                          0b11100000, 0b00000111, 0b11000000, 0b00001111,
-                          0b11110000, 0b00010011, 0b10010000, 0b00011111,
-                          0b11111000, 0b00111000, 0b00111000, 0b00111111,
-                          0b11111110, 0b11111110, 0b11110000, 0b00011111,
-                          0b11111110, 0b11111110, 0b11100000, 0b00001111,
-                          0b11111110, 0b11111110, 0b11100000, 0b00001111,
-                          0b11111110, 0b00000000, 0b00000000, 0b00000011,
-                          0b11111111, 0b11111110, 0b11100000, 0b00001111,
-                          0b11111111, 0b11111110, 0b11100000, 0b00001111,
-                          0b11111111, 0b11111110, 0b11110000, 0b00011111,
-                          0b11111111, 0b11111110, 0b11111000, 0b00111111,
-                          0b11111111, 0b11111110, 0b11111110, 0b11111111,
-                          0b11111111, 0b11111110, 0b11111110, 0b11111111,
-                          0b11111111, 0b11111000, 0b00000000, 0b00000000,
-                          0b11111111, 0b11111110, 0b11111110, 0b11111111};
-
-   const uint8_t numset[4][6] = {
-    {0b00011000,
-     0b00111000,
-     0b00011000,
-     0b00011000,
-     0b00011000,
-     0b01111110},
-
-    {0b00111100,
-     0b01100110,
-     0b00001100,
-     0b00011000,
-     0b00110000,
-     0b01111110},
-
-    {0b01111110,
-     0b00001100,
-     0b00011000,
-     0b00001100,
-     0b01100110,
-     0b00111100},
-
-    {0b00001100,
-     0b00011100,
-     0b00111100,
-     0b01101100,
-     0b01111110,
-     0b00001100}
-    };
-
-  /*
-    DCD Device:
-    Offset      Value   Sample Value from HD20
-    0   0x83
-    1   0x00
-    2-5 Status
-    6-7 Device type     0x0001
-    8-9 Device manufacturer     0x0001
-    10  Device characteristics bit field (see below)    0xE6
-    11-13       Number of blocks        0x009835
-    14-15       Number of spare blocks  0x0045
-    16-17       Number of bad blocks    0x0001
-    18-69       Manufacturer reserved
-    70-197      Icon (see below)
-    198-325     Icon mask (see below)
-    326 Device location string length
-    327-341     Device location string
-    342 Checksum
-
-    The device characteristics bit field is defined as follows:
-    Value       Meaning
-    0x80        Mountable
-    0x40        Readable
-    0x20        Writable
-    0x10        Ejectable (see below)
-    0x08        Write protected
-    0x04        Icon included
-    0x02        Disk in place (see below)
-
-    The "ejectable" and "disk in place" bits are ostensibly intended to support removable media, however no mechanism for ejecting disks is known to exist in the protocol.
-*/
-  payload[7] = 1;
-  payload[9] = 1;
-  payload[10] = 0x80 | 0x40 | 0x20 | 0x04 | 0x02; // real HD20 says 0xe6, which is same;
-  if (readonly) {payload[10] |= 0x08;};
-  // no way to eject DCD's, so 0x10 and 0x02 cannot change.
-
-  payload[11] = (_disk_size_in_blocks >> 16) & 0xff;
-  payload[12] = (_disk_size_in_blocks >> 8) & 0xff;
-  payload[13] = _disk_size_in_blocks & 0xff;
-
-  memcpy(&payload[70], icon, sizeof(icon));
-  for (int i = 0 ; i < 6 ; i++)
-  {
-    payload[70+96+4*i]=~numset[get_disk_number()-'0'][i];
-  }
-  memset(&payload[198], 0xff, 128);
-  payload[326] = 10; // seems to be limited to 12 chars
-  strcpy((char*)&payload[327],"FujiNet_D");
-  payload[336] = get_disk_number()+1;
-}
-
-void macFloppy::process(mac_cmd_t cmd)
-{
-  uint32_t sector_num;
-  uint8_t buffer[512];
-  char s[3];
-
-  switch (cmd)
-  {
-  case 'R':
-    fnUartBUS.readBytes(s, 3);
-    sector_num = ((uint32_t)s[0] << 16) + ((uint32_t)s[1] << 8) + (uint32_t)s[2];
-    Debug_printf("\nDCD sector request: %06lx", sector_num);
-    if (_disk->read(sector_num, buffer))
-      Debug_printf("\nError Reading Sector %06lx",sector_num);
-    // todo: error handling
-    fnUartBUS.write(buffer, sizeof(buffer));
-    break;
-  case 'T':
-    memset(buffer,0,sizeof(buffer));
-    dcd_status(buffer);
-    Debug_printf("\nSending STATUS block");
-    fnUartBUS.write(&buffer[6], 336); // status info block is 336 char's without header and checksum
-    break;
-  case 'W':
-    // code on PICO:
-    // uart_putc_raw(UART_ID, 'W');
-    // uart_putc_raw(UART_ID, (sector >> 16) & 0xff);
-    // uart_putc_raw(UART_ID, (sector >> 8) & 0xff);
-    // uart_putc_raw(UART_ID, sector & 0xff);
-    // sector++;
-    // uart_write_blocking(UART_ID, &payload[26], 512);
-    fnUartBUS.readBytes(s, 3);
-    fnUartBUS.readBytes(buffer, sizeof(buffer));
-    sector_num = ((uint32_t)s[0] << 16) + ((uint32_t)s[1] << 8) + (uint32_t)s[2];
-    Debug_printf("\nDCD sector write: %06lx", sector_num);
-    if (_disk->write(sector_num, buffer))
-    {
-      Debug_printf("\nError Writing Sector %06lx", sector_num);
-      fnUartBUS.write('e');
-    }
-    else
-    {
-      fnUartBUS.write('w');
-    }
-    break;
-  default:
-    break;
-  }
 }
 
 #endif // BUILD_MAC

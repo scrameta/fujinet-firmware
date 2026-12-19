@@ -38,7 +38,7 @@ fujiError_t NetworkProtocolSD::open_file_handle()
     // return error if SD is not mounted
     if (check_fs() != FUJI_ERROR::NONE) return FUJI_ERROR::UNSPECIFIED;
 
-    // Map aux1 to mode
+    // Map streamMode to an fopen() mode
     switch (streamMode)
     {
     case ACCESS_MODE::READ:
@@ -61,14 +61,14 @@ fujiError_t NetworkProtocolSD::open_file_handle()
     // Do the open.
     if (fh != nullptr)
         close_file_handle();
-    fh = fnSDFAT.file_open(opened_url->path.c_str(), mode);
+    fh = fnSDFAT.file_open(opened_path.c_str(), mode);
     if (fh == nullptr)
         errno_to_error();
     else
         error = NDEV_STATUS::SUCCESS;
 
     Debug_printf("NetworkProtocolSD::open_file_handle(file: \"%s\" mode: \"%s\") error: %d\r\n",
-                 opened_url->path.c_str(), mode, (int) error);
+                 opened_path.c_str(), mode, (int) error);
 
     return nullptr == fh ? FUJI_ERROR::UNSPECIFIED : FUJI_ERROR::NONE;
 }
@@ -79,14 +79,14 @@ fujiError_t NetworkProtocolSD::open_dir_handle()
     if (check_fs() != FUJI_ERROR::NONE) return FUJI_ERROR::UNSPECIFIED;
 
     fnSDFAT.dir_close();
-    bool success = fnSDFAT.dir_open(dir.c_str(), filename.c_str(), 0);
-    if (!success)
+    success_is_true result = fnSDFAT.dir_open(dir.c_str(), filename.c_str(), 0);
+    if (result.is_error())
         errno_to_error();
     else
         error = NDEV_STATUS::SUCCESS;
 
-    Debug_printf("NetworkProtocolSD::open_dir_handle(%s) error: %d\r\n", opened_url->path.c_str(), (int) error);
-    return success ? FUJI_ERROR::NONE : FUJI_ERROR::UNSPECIFIED;
+    Debug_printf("NetworkProtocolSD::open_dir_handle(%s) error: %d\r\n", opened_path.c_str(), (int) error);
+    return result.is_success() ? FUJI_ERROR::NONE : FUJI_ERROR::UNSPECIFIED;
 }
 
 fujiError_t NetworkProtocolSD::mount(PeoplesUrlParser *url)
@@ -223,8 +223,8 @@ fujiError_t NetworkProtocolSD::rename(PeoplesUrlParser *url)
     if (NetworkProtocolFS::rename(url) != FUJI_ERROR::NONE)
         return FUJI_ERROR::UNSPECIFIED;
 
-    bool success = fnSDFAT.rename(filename.c_str(), destFilename.c_str());
-    if (!success)
+    success_is_true result = fnSDFAT.rename(filename.c_str(), destFilename.c_str());
+    if (result.is_error())
         errno_to_error();
     else
         error = NDEV_STATUS::SUCCESS;
@@ -240,12 +240,12 @@ fujiError_t NetworkProtocolSD::del(PeoplesUrlParser *url)
     // return error if SD is not mounted
     if (check_fs() != FUJI_ERROR::NONE) return FUJI_ERROR::UNSPECIFIED;
 
-    bool success = fnSDFAT.remove(url->path.c_str());
-    if (!success)
+    success_is_true result = fnSDFAT.remove(file_path(url).c_str());
+    if (result.is_error())
         errno_to_error();
     else
         error = NDEV_STATUS::SUCCESS;
-    Debug_printf("NetworkProtocolSD::del(%s) error: %d\r\n", url->path.c_str(), (int) error);
+    Debug_printf("NetworkProtocolSD::del(%s) error: %d\r\n", file_path(url).c_str(), (int) error);
 
     return NDEV_STATUS::SUCCESS != error ? FUJI_ERROR::UNSPECIFIED : FUJI_ERROR::NONE;
 }
@@ -257,12 +257,12 @@ fujiError_t NetworkProtocolSD::mkdir(PeoplesUrlParser *url)
     // return error if SD is not mounted
     if (check_fs() != FUJI_ERROR::NONE) return FUJI_ERROR::UNSPECIFIED;
 
-    bool success = fnSDFAT.mkdir(url->path.c_str());
-    if (!success)
+    success_is_true result = fnSDFAT.mkdir(file_path(url).c_str());
+    if (result.is_error())
         errno_to_error();
     else
         error = NDEV_STATUS::SUCCESS;
-    Debug_printf("NetworkProtocolSD::mkdir(%s) error: %d\r\n", url->path.c_str(), (int) error);
+    Debug_printf("NetworkProtocolSD::mkdir(%s) error: %d\r\n", file_path(url).c_str(), (int) error);
 
     return NDEV_STATUS::SUCCESS != error ? FUJI_ERROR::UNSPECIFIED : FUJI_ERROR::NONE;
 }
@@ -274,12 +274,12 @@ fujiError_t NetworkProtocolSD::rmdir(PeoplesUrlParser *url)
     // return error if SD is not mounted
     if (check_fs() != FUJI_ERROR::NONE) return FUJI_ERROR::UNSPECIFIED;
 
-    bool success = fnSDFAT.rmdir(url->path.c_str());
-    if (!success)
+    success_is_true result = fnSDFAT.rmdir(file_path(url).c_str());
+    if (result.is_error())
         errno_to_error();
     else
         error = NDEV_STATUS::SUCCESS;
-    Debug_printf("NetworkProtocolSD::rmdir(%s) error: %d\r\n", url->path.c_str(), (int) error);
+    Debug_printf("NetworkProtocolSD::rmdir(%s) error: %d\r\n", file_path(url).c_str(), (int) error);
 
     return NDEV_STATUS::SUCCESS != error ? FUJI_ERROR::UNSPECIFIED : FUJI_ERROR::NONE;
 }
@@ -289,17 +289,16 @@ fujiError_t NetworkProtocolSD::stat()
     // return error if SD is not mounted
     if (check_fs() != FUJI_ERROR::NONE) return FUJI_ERROR::UNSPECIFIED;
 
-    if (fh != nullptr)
-        fileSize = FileSystem::filesize(fh);
-    else
-        fileSize = fnSDFAT.filesize(opened_url->path.c_str());
-
-    if (fileSize < 0)
+    file_size_t size = fh != nullptr ? FileSystem::filesize(fh) : fnSDFAT.filesize(opened_path.c_str());
+    if (size.to(&fileSize).is_error())
+    {
+        fileSize = -1;
         errno_to_error();
+    }
     else
         error = NDEV_STATUS::SUCCESS;
 
-    Debug_printf("NetworkProtocolSD::stat(%s) fileSize: %d\r\n", opened_url->path.c_str(), fileSize);
+    Debug_printf("NetworkProtocolSD::stat(%s) fileSize: %d\r\n", opened_path.c_str(), fileSize);
 
     return fileSize < 0 ? FUJI_ERROR::UNSPECIFIED : FUJI_ERROR::NONE;
 }
@@ -308,7 +307,7 @@ fujiError_t NetworkProtocolSD::lock(PeoplesUrlParser *url)
 {
     interruptEnable = false; // no need for network interrupts
 
-    Debug_printf("NetworkProtocolSD::lock(%s) - not implemented\r\n", url->path.c_str());
+    Debug_printf("NetworkProtocolSD::lock(%s) - not implemented\r\n", file_path(url).c_str());
 
     // return error if SD is not mounted
     if (check_fs() != FUJI_ERROR::NONE) return FUJI_ERROR::UNSPECIFIED;
@@ -321,7 +320,7 @@ fujiError_t NetworkProtocolSD::unlock(PeoplesUrlParser *url)
 {
     interruptEnable = false; // no need for network interrupts
 
-    Debug_printf("NetworkProtocolSD::unlock(%s) - not implemented\r\n", url->path.c_str());
+    Debug_printf("NetworkProtocolSD::unlock(%s) - not implemented\r\n", file_path(url).c_str());
 
     // return error if SD is not mounted
     if (check_fs() != FUJI_ERROR::NONE) return FUJI_ERROR::UNSPECIFIED;

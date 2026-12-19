@@ -30,13 +30,13 @@ protected:
     //virtual void comlynx_control_send();
     //virtual void comlynx_control_ready() override;
 
-    void comlynx_process() override;
+    void comlynx_process(const FujiLynxPacket &packet) override;
     void shutdown() override;
 
     printer_emu *_pptr = nullptr;
     FileSystem *_storage = nullptr;
 
-    time_t _last_ms;
+    time_t _last_ms = 0;
     uint8_t _lastaux1;
     uint8_t _lastaux2;
 

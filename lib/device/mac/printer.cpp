@@ -21,18 +21,12 @@ macPrinter::~macPrinter()
 }
 
 /**
- * Print from CP/M, which is one character...at...a...time...
+ * Print from CP/M, collected into records by the printer emulator.
  */
 void macPrinter::print_from_cpm(uint8_t c)
 {
-    _pptr->provideBuffer()[_llen++]=c;
-
-    if (c == 0x0D || c == 0x0a || _llen == 80)
-    {
-        _last_ms = fnSystem.millis();
-        _pptr->process(_llen, 0, 0);
-        _llen = 0;
-    }
+    _last_ms = fnSystem.millis();
+    _pptr->cpm_putc(c);
 }
 
 void macPrinter::process(mac_cmd_t cmd)
@@ -76,16 +70,9 @@ void macPrinter::set_printer_type(macPrinter::printer_type printer_type)
 
 macPrinter::printer_type macPrinter::match_modelname(std::string model_name)
 {
-    const char *models[PRINTER_INVALID] =
-        {
-            "file printer (RAW)",
-            "file printer (TRIM)",
-            "file printer (ASCII)",
-            "Epson 80",
-            "HTML printer"};
     int i;
     for (i = 0; i < PRINTER_INVALID; i++)
-        if (model_name.compare(models[i]) == 0)
+        if (model_name.compare(printer_model_str[i]) == 0)
             break;
 
     return (printer_type)i;

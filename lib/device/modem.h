@@ -16,11 +16,6 @@
   extern iecModem *sioR;
 #endif
 
-#ifdef BUILD_ADAM
-# include "adamnet/modem.h"
-  extern adamModem *sioR;
-#endif
-
 #ifdef BUILD_LYNX
 //# include "comlynx/modem.h"
 //  extern lynxModem *sioR;
@@ -54,11 +49,6 @@ extern adamModem *sioR;
 #ifdef BUILD_RC2014
 #include "rc2014/modem.h"
   extern rc2014Modem *sioR;
-#endif
-
-#ifdef BUILD_H89
-# include "h89/modem.h"
-  extern H89Modem *sioR;
 #endif
 
 #ifdef BUILD_COCO

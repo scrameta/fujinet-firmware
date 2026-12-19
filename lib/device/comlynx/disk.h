@@ -1,42 +1,44 @@
 #ifndef LYNX_DISK_H
 #define LYNX_DISK_H
 
-#include "../disk.h"
-#include "bus.h"
-#include "global_types.h"
-#include "media.h"
+#include "FujiDiskDrive.h"
+#include "mediatype.h"
+#include "disk/LynxImage.h"
 
 typedef enum
 {
-	BLOCK_RAW = 0,
-	BLOCK_LZSA2,
+    BLOCK_RAW = 0,
+    BLOCK_LZSA2,
     BLOCK_LZ4
 } block_compression_t;
 
 #define BLOCK_COMPRESS_CUTOFF   950
+#define INVALID_SECTOR_VALUE    0xFFFFFFFF
 
 
-class lynxDisk : public virtualDevice
+class lynxDisk : public FujiDiskDrive
 {
 private:
-    MediaType *_media = nullptr;
-  
+
     unsigned long blockNum=INVALID_SECTOR_VALUE;
-    
-    void comlynx_process() override;
+
+    void comlynx_process(const FujiLynxPacket &packet) override;
     void read_block(uint32_t block);
     void write_block(uint32_t block);
 
 public:
     lynxDisk();
-    mediatype_t mount(FILE *f, const char *filename, uint32_t disksize,
-                      disk_access_flags_t access_mode,
-                      mediatype_t disk_type = MEDIATYPE_UNKNOWN);
-    void unmount();
-    error_is_true write_blank(FILE *f, uint32_t numBlocks);
+    error_is_true mount(fnFile *fileh, const char *filename, uint32_t disksize,
+                        disk_access_flags_t access_mode, fujiHost *host = nullptr) override;
+    void unmount() override;
+    struct NewDiskRequest {
+        uint8_t hostSlot;
+        uint8_t deviceSlot;
+        u32le_t numBlocks;
+        char filename[MAX_FILENAME_LEN];
+    } __attribute__((packed));
+    error_is_true write_blank(FILE *f, const NewDiskRequest &req);
     virtual void reset() override;
-
-    mediatype_t mediatype() { return _media == nullptr ? MEDIATYPE_UNKNOWN : _media->_mediatype; };
 
     ~lynxDisk();
 };

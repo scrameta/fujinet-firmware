@@ -6,24 +6,31 @@
 #include "../../include/debug.h"
 
 #include "rs232/rs232Fuji.h"
-#include "rs232/network.h"
+#include "rs232/rs232Network.h"
 #include "modem.h"
 #include "siocpm.h"
 
 #include "fnSystem.h"
 #include "fnConfig.h"
+#include "fnWiFi.h"
 #include "fnDNS.h"
 #include "led.h"
 #include "utils.h"
 #include "fuji_endian.h"
 
 #ifdef ESP_PLATFORM
-#define SERIAL_DEVICE FN_UART_BUS
+#define SERIAL_DEVICE PIN_BUS_UART
 #else /* !ESP_PLATFORM */
 #define SERIAL_DEVICE Config.get_serial_port()
 #endif /* ESP_PLATFORM */
 
-// Helper functions outside the class defintions
+#if FUJINET_OVER_USB
+// run USB just above the WiFi task (prio 23) until association, per drivewire.cpp
+#define RS232_USB_BOOT_PRIORITY 24
+#define RS232_USB_RUN_PRIORITY  20
+#endif
+
+// Helper functions outside the class definitions
 
 // Calculate 8-bit checksum
 uint8_t rs232_checksum(uint8_t *buf, unsigned short len)
@@ -46,41 +53,40 @@ void systemBus::transaction_accept(transState_t expectMoreData)
 void systemBus::transaction_success()
 {
     assert(_transaction_state == TRANS_STATE::NO_GET || _transaction_state == TRANS_STATE::DID_GET);
-    sendReplyPacket(_activeDev->_devnum, true, nullptr, 0);
+    sendReplyPacket(_activeDev->id(), true, nullptr, 0);
     _transaction_state = TRANS_STATE::INVALID;
 }
 
 void systemBus::transaction_error()
 {
-    sendReplyPacket(_activeDev->_devnum, false, nullptr, 0);
+    sendReplyPacket(_activeDev->id(), false, nullptr, 0);
     _transaction_state = TRANS_STATE::INVALID;
 }
 
-success_is_true systemBus::transaction_get(void *data, size_t len)
+size_result_t systemBus::transaction_get(void *data, size_t len)
 {
     assert(_transaction_state == TRANS_STATE::WILL_GET);
     _transaction_state = TRANS_STATE::DID_GET;
 
     if (!len)
-        RETURN_SUCCESS_AS_TRUE();
+        RETURN_SIZE(0);
 
+    // A frame with no data block is an empty payload, not a failure: fujinet-lib
+    // clears a login or password by sending one (#1861).
     auto optional_data = _activePacket->data();
     if (!optional_data.has_value())
-        RETURN_ERROR_AS_FALSE();
+        RETURN_SIZE(0);
     size_t avail = optional_data.value().size() - _activePacketDataPosition;
     avail = std::min(avail, (size_t) len);
     memcpy(data, optional_data.value().data() + _activePacketDataPosition, avail);
     _activePacketDataPosition += avail;
-
-    if (avail != len)
-        RETURN_ERROR_AS_FALSE();
-    RETURN_SUCCESS_AS_TRUE();
+    RETURN_SIZE(avail);
 }
 
 void systemBus::transaction_send(const void *data, size_t len, bool is_error)
 {
     assert(_transaction_state == TRANS_STATE::NO_GET);
-    sendReplyPacket(_activeDev->_devnum, !is_error, data, len);
+    sendReplyPacket(_activeDev->id(), !is_error, data, len);
     _transaction_state = TRANS_STATE::INVALID;
 }
 
@@ -88,14 +94,6 @@ void systemBus::transaction_send(const void *data, size_t len, bool is_error)
 void systemBus::_rs232_process_cmd()
 {
     Debug_printf("rs232_process_cmd()\n");
-#ifdef OBSOLETE
-    if (_modemDev != nullptr && _modemDev->modemActive && Config.get_modem_enabled())
-    {
-        _modemDev->modemActive = false;
-        Debug_println("Modem was active - resetting RS232 baud");
-        _serial.setBaudrate(_rs232Baud);
-    }
-#endif /* OBSOLETE */
 
     ByteBuffer packet;
     int val, count;
@@ -112,7 +110,7 @@ void systemBus::_rs232_process_cmd()
     if (val < 0)
         return;
 
-    auto tempFrame = readBusPacket(val);
+    auto tempFrame = readFujiBusPacket(val);
     if (!tempFrame)
     {
         Debug_printv("packet fail");
@@ -123,58 +121,38 @@ void systemBus::_rs232_process_cmd()
     fnLedManager.set(eLed::LED_BUS, true);
 
     Debug_printf("\nCF: dev:%02x cmd:%02x dlen:%d\n",
-                 tempFrame->device(), tempFrame->command(),
+                 (uint8_t) tempFrame->device(), (uint8_t) tempFrame->command(),
                  tempFrame->data() ? tempFrame->data()->size() : -1);
 
-
     _activePacket = tempFrame.get();
-    _activeDev = nullptr;
-
-    if (tempFrame->device() == FUJI_DEVICEID_DISK && _fujiDev != nullptr
-        && _fujiDev->boot_config)
-    {
-        _activeDev = &_fujiDev->bootdisk;
-        Debug_println("FujiNet CONFIG boot");
-    }
-    else
-    {
-        // find device, ack and pass control
-        // or go back to WAIT
-        for (auto devicep : _daisyChain)
-        {
-            if (tempFrame->device() == devicep->_devnum)
-            {
-                _activeDev = devicep;
-                break;
-            }
-        }
-    }
-
+    _activeDev = _daisyChain.deviceWithFujiID(tempFrame->device());
     if (_activeDev != nullptr)
         _activeDev->rs232_process(*tempFrame);
+    else
+    {
+        Debug_printf("No such device 0x%02x\n", (uint8_t) tempFrame->device());
+        transaction_error();
+    }
 
     fnLedManager.set(eLed::LED_BUS, false);
 }
 
 /*
- Primary RS232 serivce loop:
- * If MOTOR line asserted, hand RS232 processing over to the TAPE device
- * If CMD line asserted, try reading CMD frame and sending it to appropriate device
- * If CMD line not asserted but MODEM is active, give it a chance to read incoming data
- * Throw out stray input on RS232 if neither of the above two are true
- * Give NETWORK devices an opportunity to signal available data
+ Primary RS232 service loop:
+ * If input is waiting, read a command frame and dispatch it
+ * Otherwise give the modem a chance to read incoming data
+ * Signal pending network data on RI (ESP) or the configured proceed line (PC)
  */
 void systemBus::service()
 {
-    // Check for any messages in our queue (this should always happen, even if any other special
-    // modes disrupt normal RS232 handling - should probably make a separate task for this)
-    /*_rs232_process_queue();*/
-
-    if (_cpmDev != nullptr && _cpmDev->cpmActive)
+#if FUJINET_OVER_USB
+    // one-shot: drop USB back to normal priority once WiFi is up
+    if (_usb_boot_priority && fnWiFi.connected())
     {
-        _cpmDev->rs232_handle_cpm();
-        return; // break!
+        _serial.setServicePriority(RS232_USB_RUN_PRIORITY);
+        _usb_boot_priority = false;
     }
+#endif
 
     if (_port->available())
     {
@@ -187,10 +165,35 @@ void systemBus::service()
     }
 
     // Handle interrupts from network protocols
-    for (int i = 0; i < 8; i++)
+    if (!_netDev.empty())
     {
-        if (_netDev[i] != nullptr)
-            _netDev[i]->rs232_poll_interrupt();
+        bool hasUpdate = false;
+        for (auto it=_netDev.begin(); it != _netDev.end(); ++it)
+        {
+            if (it->second->poll_interrupt())
+            {
+                hasUpdate = true;
+                break;
+            }
+        }
+        if (!isBoIP())
+        {
+#ifdef ESP_PLATFORM
+            _serial.setRI(!hasUpdate);
+#else /* ! ESP_PLATFORM */
+            switch (Config.get_serial_proceed())
+            {
+            case fnConfig::SERIAL_PROCEED_DTR:
+                _serial.setDSR(!hasUpdate); // drives RS-232 DTR
+                break;
+            case fnConfig::SERIAL_PROCEED_RTS:
+                _serial.setCTS(!hasUpdate); // drives RS-232 RTS
+                break;
+            default:
+                break; // SERIAL_PROCEED_NONE / invalid
+            }
+#endif /* ESP_PLATFORM */
+        }
     }
 }
 
@@ -211,95 +214,79 @@ void systemBus::setup()
         _port = &_boip;
     }
     else {
-#if FUJINET_OVER_USB
+#if FUJINET_OVER_USB || FUJINET_OVER_PPI
         _serial.begin();
 #else /* ! FUJINET_OVER_USB */
         _serial.begin(ChannelConfig()
                       .baud(Config.get_serial_baud())
                       .readTimeout(200)
                       .deviceID(SERIAL_DEVICE)
+#ifdef ESP_PLATFORM
+                      .rtsPin(PIN_RS232_RTS)
+                      .ctsPin(PIN_RS232_CTS)
+                      .dtrPin(PIN_RS232_DTR)
+                      .dsrPin(PIN_RS232_DSR)
+                      .dcdPin(PIN_RS232_DCD)
+                      .riPin(PIN_RS232_RI)
+#endif /* ESP_PLATFORM */
                       );
 #endif /* FUJINET_OVER_USB */
         _port = &_serial;
     }
 
 #else /* FUJINET_OVER_USB */
+    // Which USB device to accept is a property of the board, not of this bus,
+    // so the pinmap supplies it: FN_USB_EXPECTED_VID / _PID, either of which may
+    // be omitted to mean "don't check that field". Keeps lib/bus board-agnostic
+    // instead of accumulating one #ifdef per co-processor board.
+#if defined(FN_USB_EXPECTED_VID) || defined(FN_USB_EXPECTED_PID)
+#ifndef FN_USB_EXPECTED_VID
+#define FN_USB_EXPECTED_VID 0
+#endif
+#ifndef FN_USB_EXPECTED_PID
+#define FN_USB_EXPECTED_PID 0
+#endif
+    _serial.setExpectedDevice(FN_USB_EXPECTED_VID, FN_USB_EXPECTED_PID);
+#endif
+    _serial.setServicePriority(RS232_USB_BOOT_PRIORITY);
+    _usb_boot_priority = true;
     _serial.begin();
     _port = &_serial;
 #endif /* FUJINET_OVER_USB */
 
+    // Skipped over the 82C55: no line noise to flush, and its handshake holds
+    // any request the host sent while we booted
+#if !FUJINET_OVER_PPI
     Debug_println("RS232 Setup Flush");
     _port->discardInput();
+#endif /* FUJINET_OVER_PPI */
 }
 
 // Add device to RS232 bus
 void systemBus::addDevice(virtualDevice *pDevice, fujiDeviceID_t device_id)
 {
-    if (device_id == FUJI_DEVICEID_FUJINET)
+    if (device_id == FUJI_DEVICEID::FUJINET)
     {
         _fujiDev = dynamic_cast<rs232Fuji *>(pDevice);
     }
-    else if (device_id == FUJI_DEVICEID_SERIAL)
+    else if (device_id == FUJI_DEVICEID::SERIAL)
     {
         _modemDev = (rs232Modem *)pDevice;
     }
-    else if (device_id >= FUJI_DEVICEID_NETWORK && device_id <= FUJI_DEVICEID_NETWORK_LAST)
+    else if (device_id >= FUJI_DEVICEID::NETWORK && device_id <= FUJI_DEVICEID::NETWORK_LAST)
     {
-        _netDev[device_id - FUJI_DEVICEID_NETWORK] = (rs232Network *)pDevice;
+        _netDev[device_id - FUJI_DEVICEID::NETWORK] = (rs232Network *)pDevice;
     }
-    else if (device_id == FUJI_DEVICEID_MIDI)
+    else if (device_id == FUJI_DEVICEID::MIDI)
     {
         _streamDev = (rs232NetStream *)pDevice;
     }
-    else if (device_id == FUJI_DEVICEID_CPM)
-    {
-        _cpmDev = (rs232CPM *)pDevice;
-    }
-    else if (device_id == FUJI_DEVICEID_PRINTER)
+    else if (device_id == FUJI_DEVICEID::PRINTER)
     {
         _printerdev = (rs232Printer *)pDevice;
     }
 
-    pDevice->_devnum = device_id;
-
-    _daisyChain.push_front(pDevice);
-}
-
-// Removes device from the RS232 bus.
-// Note that the destructor is called on the device!
-void systemBus::remDevice(virtualDevice *p)
-{
-    _daisyChain.remove(p);
-}
-
-// Should avoid using this as it requires counting through the list
-int systemBus::numDevices()
-{
-    int i = 0;
-    __BEGIN_IGNORE_UNUSEDVARS
-    for (auto devicep : _daisyChain)
-        i++;
-    return i;
-    __END_IGNORE_UNUSEDVARS
-}
-
-void systemBus::changeDeviceId(virtualDevice *p, int device_id)
-{
-    for (auto devicep : _daisyChain)
-    {
-        if (devicep == p)
-            devicep->_devnum = (fujiDeviceID_t) device_id;
-    }
-}
-
-virtualDevice *systemBus::deviceById(fujiDeviceID_t device_id)
-{
-    for (auto devicep : _daisyChain)
-    {
-        if (devicep->_devnum == device_id)
-            return devicep;
-    }
-    return nullptr;
+    _daisyChain.addDevice(pDevice, device_id);
 }
 
 // Give devices an opportunity to clean up before a reboot
@@ -309,7 +296,7 @@ void systemBus::shutdown()
 
     for (auto devicep : _daisyChain)
     {
-        Debug_printf("Shutting down device %02x\n",devicep->id());
+        Debug_printf("Shutting down device %02x\n", (uint8_t) devicep->id());
         devicep->shutdown();
     }
     Debug_printf("All devices shut down.\n");
@@ -330,10 +317,11 @@ void systemBus::setBaudrate(int baud)
 
     Debug_printf("Changing baudrate from %d to %d\n", _rs232Baud, baud);
     _rs232Baud = baud;
-    _serial.setBaudrate(baud);
+    if (!isBoIP())
+        _serial.setBaudrate(baud);
 }
 
-std::unique_ptr<FujiBusPacket> systemBus::readBusPacket(int first)
+std::unique_ptr<FujiBusPacket> systemBus::readFujiBusPacket(int first)
 {
     ByteBuffer packet;
     int count = 0;
@@ -364,7 +352,7 @@ std::unique_ptr<FujiBusPacket> systemBus::readBusPacket(int first)
     return FujiBusPacket::fromSerialized(packet);
 }
 
-void systemBus::writeBusPacket(FujiBusPacket &packet)
+success_is_true systemBus::writeFujiBusPacket(FujiBusPacket &packet)
 {
     ByteBuffer encoded = packet.serialize();
     _port->write(encoded.data(), encoded.size());
@@ -372,13 +360,13 @@ void systemBus::writeBusPacket(FujiBusPacket &packet)
     Debug_printv("Sent %d:\n%s", encoded.size(),
                  util_hexdump(encoded.data(), encoded.size()).c_str());
 #endif // DEBUG_RAW_PACKET
-    return;
+    RETURN_SUCCESS_AS_TRUE();
 }
 
 void systemBus::sendReplyPacket(fujiDeviceID_t source, bool ack, const void *data, size_t length)
 {
     // FIXME - check to make sure this wasn't through a bus call
-    if (source == _modemDev->_devnum)
+    if (source == _modemDev->id())
     {
         _port->write(data, length);
         return;
@@ -392,9 +380,14 @@ void systemBus::sendReplyPacket(fujiDeviceID_t source, bool ack, const void *dat
         bb.assign(start, start + length);
     }
 
-    FujiBusPacket packet(source, ack ? FUJICMD_ACK : FUJICMD_NAK, bb);
-    writeBusPacket(packet);
+    FujiBusPacket packet(source, ack ? CMD::FUJI_ACK : CMD::FUJI_NAK, bb);
+    writeFujiBusPacket(packet);
     return;
+}
+
+fujiDeviceID_t virtualDevice::id()
+{
+    return SYSTEM_BUS.fujiIDForDevice(this);
 }
 
 #endif /* BUILD_RS232 */

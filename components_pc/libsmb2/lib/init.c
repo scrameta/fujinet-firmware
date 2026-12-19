@@ -87,7 +87,7 @@
 #endif // __ANDROID__
 
 static int
-smb2_parse_args(struct smb2_context *smb2, const char *args)
+smb2_parse_args(struct smb2_context *smb2, char *args)
 {
         while (args && *args != 0) {
                 char *next, *value;
@@ -213,6 +213,7 @@ struct smb2_url *smb2_parse_url(struct smb2_context *smb2, const char *url)
         char *shared_folder = strchr(ptr, '/');
         if (!shared_folder) {
                 smb2_set_error(smb2, "Wrong URL format");
+                smb2_destroy_url(u);
                 return NULL;
         }
         int len_shared_folder = strlen(shared_folder);

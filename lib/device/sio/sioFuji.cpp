@@ -1,23 +1,16 @@
 #ifdef BUILD_ATARI
 
 #include "sioFuji.h"
-#include "fsFlash.h"
-#include "fnFsSD.h"
-#include "utils.h"
-#include "base64.h"
-#include "compat_string.h"
-#include "fuji_endian.h"
+#include "sioNetwork.h"
 #include "siocpm.h"
-
-#include <cstring>
+#include "fsFlash.h"
+#include "compat_string.h"
+#include "utils.h"
 
 extern sioCPM sioZ;
 
 #define IMAGE_EXTENSION ".atr"
 #define LOBBY_URL       "tnfs://tnfs.fujinet.online/ATARI/_lobby.xex"
-
-sioFuji platformFuji;
-fujiDevice *theFuji = &platformFuji; // Global fuji object.
 
 #ifdef ESP_PLATFORM
 std::unique_ptr<sioNetwork, PSRAMDeleter<sioNetwork>> sioNetDevs[MAX_NETWORK_DEVICES];
@@ -108,6 +101,16 @@ void say_swap_label()
     util_sam_say("DIHSK7Q ", true);
 }
 
+// Announce the new D1: through SAM, out SIO pin 11
+void sioFuji::announce_rotation(int drive_slot)
+{
+    if (!Config.get_general_rotation_sounds())
+        return;
+
+    say_swap_label();
+    say_number(drive_slot + 1); // because slots start from 0
+}
+
 // Constructor
 sioFuji::sioFuji() : fujiDevice(MAX_DISK_DEVICES, IMAGE_EXTENSION, LOBBY_URL)
 {
@@ -138,20 +141,6 @@ sioFuji::sioFuji() : fujiDevice(MAX_DISK_DEVICES, IMAGE_EXTENSION, LOBBY_URL)
     }
 #endif
 
-}
-
-// Set SSID
-void sioFuji::sio_net_set_ssid(const FujiSIOPacket &packet)
-{
-    SSIDConfig cfg;
-    transaction_begin(TRANS_STATE::WILL_GET);
-    if (!transaction_get(&cfg, sizeof(cfg))) {
-        transaction_error();
-        return;
-    }
-
-    fujicore_net_set_ssid_success(cfg.ssid, cfg.password, packet.param(0));
-    transaction_complete();
 }
 
 // Set SIO baudrate
@@ -191,12 +180,12 @@ void sioFuji::sio_set_baudrate(const FujiSIOPacket &packet)
             break;
 
         default:
-            transaction_error();
+            SYSTEM_BUS.transaction_error();
             return;
     }
 
     // send complete with current baudrate
-    transaction_complete();
+    SYSTEM_BUS.transaction_success();
 
 #ifndef ESP_PLATFORM
     fnSystem.delay_microseconds(2000);
@@ -205,143 +194,28 @@ void sioFuji::sio_set_baudrate(const FujiSIOPacket &packet)
 }
 
 // Do SIO copy
-void sioFuji::sio_copy_file(const FujiSIOPacket &packet)
+void sioFuji::fujidev_copy_file(const FUJI_COMMAND_PACKET &packet)
 {
-    uint8_t csBuf[256];
-    std::string copySpec;
-    std::string sourcePath;
-    std::string destPath;
-    uint8_t ck;
-    fnFile *sourceFile;
-    fnFile *destFile;
-    char *dataBuf;
-    unsigned char sourceSlot;
-    unsigned char destSlot;
-#ifndef ESP_PLATFORM
-    uint64_t poll_ts = fnSystem.millis();
-#endif
+    char copySpec[MAX_FILENAME_LEN] = {};
 
-    dataBuf = (char *)malloc(532);
-
-    if (dataBuf == nullptr)
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
+    if (SYSTEM_BUS.transaction_get(copySpec, sizeof(copySpec)).is_error())
     {
-        transaction_error();
+        SYSTEM_BUS.transaction_error();
         return;
     }
 
-    memset(&csBuf, 0, sizeof(csBuf));
-
-    transaction_begin(TRANS_STATE::WILL_GET); // quick fix to permit copy to work again
-    if (!transaction_get(csBuf, sizeof(csBuf)))
+    Debug_printf("copySpec: %s\n", copySpec);
+    if (copySpec[0] == '\0' || strchr(copySpec, '|') == nullptr)
     {
-        transaction_error();
-        free(dataBuf);
+        SYSTEM_BUS.transaction_error();
         return;
     }
 
-    copySpec = std::string((char *)csBuf);
-
-    Debug_printf("copySpec: %s\n", copySpec.c_str());
-
-    // Check for malformed copyspec.
-    if (copySpec.empty() || copySpec.find_first_of("|") == std::string::npos)
-    {
-        transaction_error();
-        free(dataBuf);
-        return;
-    }
-
-    sourceSlot = packet.param(0);
-    destSlot = packet.param(1);
-
-    sourceSlot--, destSlot--;
-
-    if (!validate_host_slot(sourceSlot) || !validate_host_slot(destSlot))
-    {
-        transaction_error();
-        free(dataBuf);
-        return;
-    }
-
-    // All good, after this point...
-
-    // Chop up copyspec.
-    sourcePath = copySpec.substr(0, copySpec.find_first_of("|"));
-    destPath = copySpec.substr(copySpec.find_first_of("|") + 1);
-
-    // At this point, if last part of dest path is / then copy filename from source.
-    if (destPath.back() == '/')
-    {
-        Debug_printf("append source file\n");
-        std::string sourceFilename = sourcePath.substr(sourcePath.find_last_of("/") + 1);
-        destPath += sourceFilename;
-    }
-
-    // Mount hosts, if needed.
-    _fnHosts[sourceSlot].mount();
-    _fnHosts[destSlot].mount();
-
-    // Open files...
-    sourceFile = _fnHosts[sourceSlot].fnfile_open(sourcePath.c_str(), (char *)sourcePath.c_str(), sourcePath.size() + 1, FILE_READ);
-
-    if (sourceFile == nullptr)
-    {
-        transaction_error();
-        free(dataBuf);
-        return;
-    }
-
-    destFile = _fnHosts[destSlot].fnfile_open(destPath.c_str(), (char *)destPath.c_str(), destPath.size() + 1, FILE_WRITE);
-
-    if (destFile == nullptr)
-    {
-        transaction_error();
-        fnio::fclose(sourceFile);
-        free(dataBuf);
-        return;
-    }
-
-    size_t readCount = 0;
-    size_t readTotal = 0;
-    size_t writeCount = 0;
-    size_t expected = _fnHosts[sourceSlot].file_size(sourceFile); // get the filesize
-    bool err = false;
-    do
-    {
-        readCount = fnio::fread(dataBuf, 1, 532, sourceFile);
-        readTotal += readCount;
-        // Check if we got enough bytes on the read
-        if (readCount < 532 && readTotal != expected)
-        {
-            err = true;
-            break;
-        }
-        writeCount = fnio::fwrite(dataBuf, 1, readCount, destFile);
-        // Check if we sent enough bytes on the write
-        if (writeCount != readCount)
-        {
-            err = true;
-            break;
-        }
-        Debug_printf("Copy File: %d bytes of %d\n", readTotal, expected);
-    } while (readTotal < expected);
-
-    if (err == true)
-    {
-        // Remove the destination file and error
-        _fnHosts[destSlot].file_remove((char *)destPath.c_str());
-        transaction_error();
-        Debug_printf("Copy File Error! wCount: %d, rCount: %d, rTotal: %d, Expect: %d\n", writeCount, readCount, readTotal, expected);
-    }
+    if (fujicore_copy_file_success(packet.param(0), packet.param(1), copySpec).is_success())
+        SYSTEM_BUS.transaction_success();
     else
-    {
-        transaction_complete();
-    }
-
-    // copyEnd:
-    fnio::fclose(sourceFile);
-    fnio::fclose(destFile);
-    free(dataBuf);
+        SYSTEM_BUS.transaction_error();
 }
 
 size_t read_file_into_vector(FILE* fIn, std::vector<uint8_t>& response_data, size_t size) {
@@ -390,8 +264,9 @@ size_t sioFuji::set_additional_direntry_details(fsdir_entry_t *f, uint8_t *dest,
         uint32_t size;
         uint8_t is_dir;
         uint8_t is_trunc;
-        uint8_t mediatype;
+        mediatype_t mediatype;
     } __attribute__((packed)) custom_details;
+    static_assert(sizeof(custom_details) == 13, "custom_details must be 13 bytes");
     dirEntryDetails details;
 
     details = _additional_direntry_details(f);
@@ -411,71 +286,6 @@ size_t sioFuji::set_additional_direntry_details(fsdir_entry_t *f, uint8_t *dest,
     return sizeof(custom_details);
 }
 
-//  Make new disk and shove into device slot
-void sioFuji::sio_new_disk()
-{
-    transaction_begin(TRANS_STATE::WILL_GET);
-    Debug_println("Fuji cmd: NEW DISK");
-
-    struct
-    {
-        unsigned short numSectors;
-        unsigned short sectorSize;
-        unsigned char hostSlot;
-        unsigned char deviceSlot;
-        char filename[MAX_FILENAME_LEN]; // WIll set this to MAX_FILENAME_LEN, later.
-    } newDisk;
-
-    // Ask for details on the new disk to create
-    if (!transaction_get(&newDisk, sizeof(newDisk)))
-    {
-        Debug_print("sio_new_disk Bad checksum\n");
-        transaction_error();
-        return;
-    }
-    if (newDisk.deviceSlot >= MAX_DISK_DEVICES || newDisk.hostSlot >= MAX_HOSTS)
-    {
-        Debug_print("sio_new_disk Bad disk or host slot parameter\n");
-        transaction_error();
-        return;
-    }
-    // A couple of reference variables to make things much easier to read...
-    fujiDisk &disk = _fnDisks[newDisk.deviceSlot];
-    fujiHost &host = _fnHosts[newDisk.hostSlot];
-
-    disk.host_slot = newDisk.hostSlot;
-    disk.access_mode = DISK_ACCESS_MODE_WRITE;
-    strlcpy(disk.filename, newDisk.filename, sizeof(disk.filename));
-
-    if (host.file_exists(disk.filename))
-    {
-        Debug_printf("sio_new_disk File exists: \"%s\"\n", disk.filename);
-        transaction_error();
-        return;
-    }
-
-    disk.fileh = host.fnfile_open(disk.filename, disk.filename, sizeof(disk.filename), FILE_WRITE);
-    if (disk.fileh == nullptr)
-    {
-        Debug_printf("sio_new_disk Couldn't open file for writing: \"%s\"\n", disk.filename);
-        transaction_error();
-        return;
-    }
-
-    bool ok = disk.disk_dev.write_blank(disk.fileh, newDisk.sectorSize, newDisk.numSectors);
-    fnio::fclose(disk.fileh);
-
-    if (ok == false)
-    {
-        Debug_print("sio_new_disk Data write failed\n");
-        transaction_error();
-        return;
-    }
-
-    Debug_print("sio_new_disk succeeded\n");
-    transaction_complete();
-}
-
 // AUX1 is our index value (from 0 to SIO_HISPEED_LOWEST_INDEX, for FN-PC 0 .. 10, 16)
 // AUX2 requests a save of the change if set to 1
 void sioFuji::sio_set_hsio_index(const FujiSIOPacket &packet)
@@ -492,7 +302,7 @@ void sioFuji::sio_set_hsio_index(const FujiSIOPacket &packet)
     if (index > SIO_HISPEED_LOWEST_INDEX && index != SIO_HISPEED_x2_INDEX) // accept 0 .. 10, 16
 #endif
     {
-        transaction_error();
+        SYSTEM_BUS.transaction_error();
         return;
     }
 
@@ -505,58 +315,25 @@ void sioFuji::sio_set_hsio_index(const FujiSIOPacket &packet)
         Config.save();
     }
 
-    transaction_complete();
+    SYSTEM_BUS.transaction_success();
 }
 
-// Mounts the desired boot disk, honoring alternate SD config and CONFIG-NG settings.
-void sioFuji::insert_boot_device(uint8_t image_id, mediatype_t disk_type,
-                                 DISK_DEVICE *disk_dev)
+std::string sioFuji::config_image()
 {
-    if (image_id != 0)
-    {
-        fujiDevice::insert_boot_device(image_id, disk_type, disk_dev);
-        return;
-    }
-
-    std::string altconfigfile = Config.get_config_filename();
-    fnFile *fBoot = nullptr;
-    size_t image_size = 0;
-    std::string boot_img;
-
-    if (!altconfigfile.empty() && fnSDFAT.running())
-    {
-        fBoot = fnSDFAT.fnfile_open(altconfigfile.c_str());
-        if (fBoot != nullptr)
-        {
-            boot_img = altconfigfile;
-            image_size = FileSystem::filesize(fBoot);
-            Debug_printf("Mounted Alternate CONFIG %s\n", boot_img.c_str());
-            disk_dev->mount(fBoot, boot_img.c_str(), image_size, DISK_ACCESS_MODE_READ, disk_type);
-            disk_dev->is_config_device = true;
-            return;
-        }
-    }
-
     if (Config.get_general_config_ng())
-    {
-        boot_img = "/autorun-cng" + _diskImageExtension;
-        Debug_printf("Mounted CONFIG-NG\n");
-    }
-    else
-    {
-        boot_img = "/autorun" + _diskImageExtension;
-    }
+        return "/autorun-cng" + _diskImageExtension;
+    return fujiDevice::config_image();
+}
 
-    fBoot = fsFlash.fnfile_open(boot_img.c_str());
-    if (fBoot == nullptr)
-    {
-        Debug_printf("Failed to open boot disk image: %s\n", boot_img.c_str());
-        return;
-    }
+// Mounts the desired boot disk, preferring an alternate CONFIG on SD
+success_is_true sioFuji::insert_boot_device(uint8_t image_id)
+{
+    std::string altconfigfile = Config.get_config_filename();
+    if (image_id == 0 && !altconfigfile.empty() && fnSDFAT.running()
+        && insert_boot_device(altconfigfile).is_success())
+        RETURN_SUCCESS_AS_TRUE();
 
-    image_size = fsFlash.filesize(fBoot);
-    disk_dev->mount(fBoot, boot_img.c_str(), image_size, DISK_ACCESS_MODE_READ, disk_type);
-    disk_dev->is_config_device = true;
+    return fujiDevice::insert_boot_device(image_id);
 }
 
 // Initializes base settings and adds our devices to the SIO bus
@@ -565,28 +342,30 @@ void sioFuji::setup()
     // set up Fuji device
     populate_slots_from_config();
 
-    insert_boot_device(Config.get_general_boot_mode(), MEDIATYPE_UNKNOWN, &bootdisk);
+    insert_boot_device(Config.get_general_boot_mode());
 
     // Disable booting from CONFIG if our settings say to turn it off
     boot_config = Config.get_general_config_enabled();
+    if (!boot_config)
+        FUJI_BOOTDISK->device_active = false;
 
     // Disable status_wait if our settings say to turn it off
     status_wait_enabled = Config.get_general_status_wait_enabled();
 
     // Add our devices to the SIO bus
     for (int i = 0; i < MAX_DISK_DEVICES; i++)
-        SYSTEM_BUS.addDevice(&_fnDisks[i].disk_dev, (fujiDeviceID_t) (FUJI_DEVICEID_DISK + i));
+        SYSTEM_BUS.addDevice(diskDrive(i), (fujiDeviceID_t) (FUJI_DEVICEID::DISK + i));
 
     for (int i = 0; i < MAX_NETWORK_DEVICES; i++)
         SYSTEM_BUS.addDevice(sioNetDevs[i].get(),
-                             (fujiDeviceID_t) (FUJI_DEVICEID_NETWORK + i));
+                             (fujiDeviceID_t) (FUJI_DEVICEID::NETWORK + i));
 
-    SYSTEM_BUS.addDevice(&_cassetteDev, FUJI_DEVICEID_CASSETTE);
-    SYSTEM_BUS.addDevice(&sioZ, FUJI_DEVICEID_CPM);
+    SYSTEM_BUS.addDevice(&_cassetteDev, FUJI_DEVICEID::CASSETTE);
+    SYSTEM_BUS.addDevice(&sioZ, FUJI_DEVICEID::CPM);
     cassette()->set_buttons(Config.get_cassette_buttons());
     cassette()->set_pulldown(Config.get_cassette_pulldown());
 
-    SYSTEM_BUS.addDevice(&_streamDev, FUJI_DEVICEID_MIDI);
+    SYSTEM_BUS.addDevice(&_streamDev, FUJI_DEVICEID::MIDI);
 }
 
 // Set NetStream HOST, PORT, and options, then start it.
@@ -594,10 +373,10 @@ void sioFuji::sio_enable_netstream(const FujiSIOPacket &packet)
 {
     char host[64];
 
-    transaction_begin(TRANS_STATE::WILL_GET);
-    if (!transaction_get(&host, sizeof(host)))
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
+    if (SYSTEM_BUS.transaction_get(&host, sizeof(host)).is_error())
     {
-        transaction_error();
+        SYSTEM_BUS.transaction_error();
         return;
     }
 
@@ -652,7 +431,7 @@ void sioFuji::sio_enable_netstream(const FujiSIOPacket &packet)
     Config.store_netstream_register(register_enabled);
     Config.save();
 
-    transaction_complete();
+    SYSTEM_BUS.transaction_success();
 
     SYSTEM_BUS.setStreamHostWithOptions(host_out,
                                         port,
@@ -665,17 +444,10 @@ void sioFuji::sio_enable_netstream(const FujiSIOPacket &packet)
                                         has_audf3);
 }
 
-void sioFuji::sio_random_number()
-{
-    transaction_begin(TRANS_STATE::NO_GET);
-    int r = rand();
-    transaction_put(&r,sizeof(int),false);
-}
-
 // Set an external clock rate in kHz defined by speed in steps of 2kHz.
 void sioFuji::fujicmd_set_sio_external_clock(uint16_t speed)
 {
-    transaction_begin(TRANS_STATE::NO_GET);
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
 
     int baudRate = speed * 1000;
 
@@ -690,7 +462,7 @@ void sioFuji::fujicmd_set_sio_external_clock(uint16_t speed)
         SYSTEM_BUS.setUltraHigh(true, baudRate);
     }
 
-    transaction_complete();
+    SYSTEM_BUS.transaction_success();
 }
 
 void sioFuji::sio_process(const FujiSIOPacket &packet)
@@ -703,155 +475,35 @@ void sioFuji::sio_process(const FujiSIOPacket &packet)
 
     switch (packet.command())
     {
-    case FUJICMD_HSIO_INDEX:
+    case CMD::FUJI_HSIO_INDEX:
         /* ACK is required here since it's not done elsewhere for this device/command. The bus should probably
         * handle this instead. Disk and network devices currently send their own ACK for this
         */
         sio_high_speed();
         break;
-    case FUJICMD_SET_HSIO_INDEX:
+    case CMD::FUJI_SET_HSIO_INDEX:
         sio_set_hsio_index(packet);
         break;
-    case FUJICMD_STATUS:
-        sio_status(packet);
         break;
-    case FUJICMD_RESET:
-        fujicmd_reset();
-        break;
-    case FUJICMD_SCAN_NETWORKS:
-        fujicmd_net_scan_networks();
-        break;
-    case FUJICMD_GET_SCAN_RESULT:
-        fujicmd_net_scan_result(packet.param(0));
-        break;
-    case FUJICMD_SET_SSID:
-        sio_net_set_ssid(packet);
-        break;
-    case FUJICMD_GET_SSID:
-        fujicmd_net_get_ssid();
-        break;
-    case FUJICMD_GET_WIFISTATUS:
-        fujicmd_net_get_wifi_status();
-        break;
-    case FUJICMD_MOUNT_HOST:
-        fujicmd_mount_host_success(packet.param8(0));
-        break;
-    case FUJICMD_MOUNT_IMAGE:
-        fujicmd_mount_disk_image_success(packet.param(0), (disk_access_flags_t) packet.param8(1));
-        break;
-    case FUJICMD_OPEN_DIRECTORY:
-        fujicmd_open_directory_success(packet.param(0));
-        break;
-    case FUJICMD_READ_DIR_ENTRY:
-        fujicmd_read_directory_entry(packet.param8(0), packet.param(1));
-        break;
-    case FUJICMD_CLOSE_DIRECTORY:
-        fujicmd_close_directory();
-        break;
-    case FUJICMD_GET_DIRECTORY_POSITION:
-        fujicmd_get_directory_position();
-        break;
-    case FUJICMD_SET_DIRECTORY_POSITION:
-        fujicmd_set_directory_position(packet.param(0));
-        break;
-    case FUJICMD_READ_HOST_SLOTS:
-        fujicmd_read_host_slots();
-        break;
-    case FUJICMD_WRITE_HOST_SLOTS:
-        fujicmd_write_host_slots();
-        break;
-    case FUJICMD_READ_DEVICE_SLOTS:
-        fujicmd_read_device_slots();
-        break;
-    case FUJICMD_WRITE_DEVICE_SLOTS:
-        fujicmd_write_device_slots();
-        break;
-    case FUJICMD_GET_WIFI_ENABLED:
-        fujicmd_net_get_wifi_enabled();
-        break;
-    case FUJICMD_SET_BAUDRATE:
+    case CMD::FUJI_SET_BAUDRATE:
         sio_set_baudrate(packet);
         break;
-    case FUJICMD_UNMOUNT_IMAGE:
-        fujicmd_unmount_disk_image_success(packet.param(0));
-        break;
-    case FUJICMD_GET_ADAPTERCONFIG:
-        // THIS IS STILL NEEDED FOR BACKWARDS COMPATIBILITY WITH
-        // FUJINET-LIB THAT SENDS 0xE8 FOR ADAPTER_CONFIG_EXTENDED
-        // WITH 0x01 IN THE AUX1 BYTE
-        if (packet.param8(0) == 1)
-            fujicmd_get_adapter_config_extended();
-        else
-            fujicmd_get_adapter_config();
-        break;
-    case FUJICMD_GET_ADAPTERCONFIG_EXTENDED:
-        fujicmd_get_adapter_config_extended();
-        break;
-    case FUJICMD_NEW_DISK:
-        sio_new_disk();
-        break;
-    case FUJICMD_UNMOUNT_HOST:
-        fujicmd_unmount_host_success(packet.param(0));
-        break;
-    case FUJICMD_SET_DEVICE_FULLPATH:
-        fujicmd_set_device_filename_success(packet.param(0), packet.param8(1) >> 4,
-                                            (disk_access_flags_t) (packet.param8(1) & 0x0F));
-        break;
-    case FUJICMD_SET_HOST_PREFIX:
-        fujicmd_set_host_prefix(packet.param(0));
-        break;
-    case FUJICMD_GET_HOST_PREFIX:
-        fujicmd_get_host_prefix(packet.param(0));
-        break;
-    case FUJICMD_SET_SIO_EXTERNAL_CLOCK:
-        fujicmd_set_sio_external_clock(packet.param(0));
-        break;
-    case FUJICMD_WRITE_APPKEY:
-        fujicmd_write_app_key(packet.param(0),
-                              get_value_or_default(mode_to_keysize, _current_appkey.mode, 64));
-        break;
-    case FUJICMD_READ_APPKEY:
-        fujicmd_read_app_key();
-        break;
-    case FUJICMD_OPEN_APPKEY:
-        fujicmd_open_app_key();
-        break;
-    case FUJICMD_CLOSE_APPKEY:
-        fujicmd_close_app_key();
-        break;
-    case FUJICMD_GET_DEVICE_FULLPATH:
-        fujicmd_get_device_filename(packet.param(0));
-        break;
-    case FUJICMD_CONFIG_BOOT:
-        fujicmd_set_boot_config(packet.param(0));
-        break;
-    case FUJICMD_COPY_FILE:
-        sio_copy_file(packet);
-        break;
-    case FUJICMD_MOUNT_ALL:
-        fujicmd_mount_all_success();
-        break;
-    case FUJICMD_SET_BOOT_MODE:
-        fujicmd_set_boot_mode(packet.param(0), MEDIATYPE_UNKNOWN, &bootdisk);
-        break;
-    case FUJICMD_ENABLE_UDPSTREAM:
+    case CMD::FUJI_ENABLE_UDPSTREAM:
         sio_enable_netstream(packet);
         break;
-    case FUJICMD_RANDOM_NUMBER:
-        sio_random_number();
+    case CMD::FUJI_SET_SIO_EXTERNAL_CLOCK:
+        fujicmd_set_sio_external_clock(packet.param(0));
         break;
-    case FUJICMD_GENERATE_GUID:
-        fujicmd_generate_guid();
-        break;
+
     default:
-        transaction_error();
+        SYSTEM_BUS.transaction_error();
     }
 }
 
 success_is_true sioFuji::fujicore_mount_disk_image_success(uint8_t deviceSlot,
                                                            disk_access_flags_t access_mode)
 {
-    if (!fujiDevice::fujicore_mount_disk_image_success(deviceSlot, access_mode))
+    if (fujiDevice::fujicore_mount_disk_image_success(deviceSlot, access_mode).is_error())
         RETURN_ERROR_AS_FALSE();
     status_wait_count = 0;
     RETURN_SUCCESS_AS_TRUE();
@@ -862,28 +514,53 @@ success_is_true sioFuji::fujicore_mount_disk_image_success(uint8_t deviceSlot,
 // we override it here to pad/encode the same computed value as LE32.
 void sioFuji::fujicmd_net_scan_networks()
 {
-    transaction_begin(TRANS_STATE::NO_GET);
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
     Debug_println("Fuji cmd: SCAN NETWORKS");
 
     char ret[4] = {0};
     fujicore_net_scan_networks();
     ret[0] = _countScannedSSIDs;
-    transaction_put((uint8_t *)ret, 4, false);
+    SYSTEM_BUS.transaction_send((uint8_t *)ret, 4, false);
 }
 
-std::optional<std::vector<uint8_t>> sioFuji::fujicore_read_app_key()
+ByteBuffer sioFuji::appkey_read()
 {
-    auto result = fujiDevice::fujicore_read_app_key();
+    u16ne_t len;
+    auto result = fujiDevice::appkey_read();
+    len = htole16(result.size());
+    result.resize(MAX_APPKEY_LEN, 0);
+    const uint8_t *len_bytes = reinterpret_cast<const uint8_t*>(&len);
+    result.insert(result.begin(), len_bytes, len_bytes + sizeof(len));
+    return result;
+}
 
-    if (result)
+void sioFuji::appkey_write(const FUJI_COMMAND_PACKET &packet)
+{
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
+
+    uint16_t keylen = packet.param(0);
+
+    // The controller always sends a fixed MAX_APPKEY_LEN payload with the real
+    // length in the params. Draining fewer bytes leaves the rest in the stream
+    // and desyncs the bus, so always read the full block and keep only keylen.
+    ByteBuffer keydata(MAX_APPKEY_LEN);
+    if (SYSTEM_BUS.transaction_get(keydata.data(), keydata.size()).is_error())
     {
-        uint16_t len = htole16(result->size());
-        result->resize(MAX_APPKEY_LEN, 0);
-        const uint8_t *len_bytes = reinterpret_cast<const uint8_t*>(&len);
-        result->insert(result->begin(), len_bytes, len_bytes + sizeof(len));
+        SYSTEM_BUS.transaction_error();
+        return;
     }
 
-    return result;
+    if (keylen > MAX_APPKEY_LEN)
+        keylen = MAX_APPKEY_LEN;
+    keydata.resize(keylen);
+
+    if (fujiDevice::appkey_write(keydata).is_error())
+    {
+        SYSTEM_BUS.transaction_error();
+        return;
+    }
+
+    SYSTEM_BUS.transaction_success();
 }
 
 #endif /* BUILD_ATARI */

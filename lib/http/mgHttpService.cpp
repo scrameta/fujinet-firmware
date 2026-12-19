@@ -10,15 +10,24 @@
 #include <ctime>
 #include <cstdlib>
 
+#include "compat_string.h"
+
 #include "clipboardManager.h"
+#include "compat_string.h"
+
 #include "fnSystem.h"
 #include "fnConfig.h"
+#include "google_scopes.h"
 #include "fnPassword.h"
+#include "fnSession.h"
 #include "fnWiFi.h"
 #include "fsFlash.h"
 #include "modem.h"
 #include "printer.h"
 #include "fujiDevice.h"
+#include "fnTaskManager.h"
+#include "fnio.h"
+#include "utils.h"
 #ifdef BUILD_ATARI
 #include "sio/sioFuji.h"
 #endif /* BUILD_ATARI */
@@ -29,9 +38,11 @@
 #include "httpService.h"
 #include "httpServiceConfigurator.h"
 #include "httpServiceParser.h"
-#include "httpServiceBrowser.h"
+#include "httpServiceBrowse.h"
+#include "httpServiceApi.h"
 #include "appKeyManager.h"
-#include "privatePage.h"
+#include "fileManager.h"
+#include "fnFsSD.h"
 
 #include "../../include/debug.h"
 
@@ -67,7 +78,6 @@ void fnHttpService::return_http_error(struct mg_connection *c, _fnwserr errnum)
         message = MSG_ERR_UNEXPECTED_HTTPD;
         break;
     }
-    // httpd_resp_send(req, message, strlen(message));
     mg_http_reply(c, 400, "", "%s\n", message);
 }
 
@@ -125,7 +135,7 @@ const char *fnHttpService::get_basename(const char *filepath)
 
 /* Set the response content type based on the file being sent.
 *  Just using the file extension
-*  If nothing is set here, the default is 'text/html'
+*  If the extension is unknown, no Content-Type is sent
 */
 void fnHttpService::set_file_content_type(struct mg_connection *c, const char *filepath)
 {
@@ -139,7 +149,7 @@ void fnHttpService::set_file_content_type(struct mg_connection *c, const char *f
     }
 }
 
-/* Send content of given file out to client
+/* Send file content after parsing for replaceable strings
 */
 void fnHttpService::send_file_parsed(struct mg_connection *c, const char *filename)
 {
@@ -148,7 +158,7 @@ void fnHttpService::send_file_parsed(struct mg_connection *c, const char *filena
     _fnwserr err = fnwserr_noerrr;
 
     // Retrieve server state
-    serverstate *pState = &fnHTTPD.state; // ops TODO
+    serverstate *pState = &fnHTTPD.state;
     FILE *fInput = pState->_FS->file_open(filename);
 
     if (fInput == nullptr)
@@ -159,8 +169,10 @@ void fnHttpService::send_file_parsed(struct mg_connection *c, const char *filena
     else
     {
         // We're going to load the whole thing into memory, so watch out for big files!
-        size_t sz = FileSystem::filesize(fInput) + 1;
-        char *buf = (char *)calloc(sz, 1);
+        size_t sz = 0;
+        char *buf = nullptr;
+        if (FileSystem::filesize(fInput).to(&sz).is_success())
+            buf = (char *)calloc(++sz, 1);
         if (buf == NULL)
         {
             Debug_printf("Couldn't allocate %u bytes to load file contents!\n", (unsigned)sz);
@@ -194,12 +206,10 @@ void fnHttpService::send_file_parsed(struct mg_connection *c, const char *filena
         return_http_error(c, err);
 }
 
-/* Send file content after parsing for replaceable strings
+/* Send content of given file out to client
 */
 void fnHttpService::send_file(struct mg_connection *c, const char *filename)
 {
-    // Debug_printf("send_file '%s'\r\n", filename);
-
     // Build the full file path
     string fpath = FNWS_FILE_ROOT;
     // Trim any '/' prefix before adding it to the base directory
@@ -215,7 +225,7 @@ void fnHttpService::send_file(struct mg_connection *c, const char *filename)
     }
 
     // Retrieve server state
-    serverstate *pState = &fnHTTPD.state; // ops TODO
+    serverstate *pState = &fnHTTPD.state;
 
     FILE *fInput = pState->_FS->file_open(fpath.c_str());
     if (fInput == nullptr)
@@ -229,7 +239,7 @@ void fnHttpService::send_file(struct mg_connection *c, const char *filename)
         // Set the response content type
         set_file_content_type(c, fpath.c_str());
         // Set the expected length of the content
-        mg_printf(c, "Content-Length: %lu\r\n\r\n", (unsigned long)FileSystem::filesize(fInput));
+        mg_printf(c, "Content-Length: %lld\r\n\r\n", (long long)FileSystem::filesize(fInput));
 
         // Send the file content out in chunks
         char *buf = (char *)malloc(FNWS_SEND_BUFF_SIZE);
@@ -242,6 +252,87 @@ void fnHttpService::send_file(struct mg_connection *c, const char *filename)
         free(buf);
         fclose(fInput);
     }
+}
+
+/* Sends header.html or footer.html. 0 for header, 1 for footer.
+   Assumes the response line and headers have already gone out and the body is
+   being sent as chunks.
+*/
+void fnHttpService::send_header_footer(struct mg_connection *c, int headfoot)
+{
+    // Build the full file path
+    string fpath = FNWS_FILE_ROOT;
+    switch (headfoot)
+    {
+    case 0:
+        fpath += "header.html";
+        break;
+    case 1:
+        fpath += "footer.html";
+        break;
+    default:
+        Debug_println("Header / Footer choice invalid");
+        return;
+    }
+
+    // Retrieve server state
+    serverstate *pState = &fnHTTPD.state;
+    FILE *fInput = pState->_FS->file_open(fpath.c_str());
+
+    if (fInput == nullptr)
+    {
+        Debug_printf("Failed to open '%s' for parsing\n", fpath.c_str());
+        return;
+    }
+
+    size_t sz = 0;
+    char *buf = nullptr;
+    if (FileSystem::filesize(fInput).to(&sz).is_success())
+        buf = (char *)calloc(++sz, 1);
+    if (buf == NULL)
+    {
+        Debug_printf("Couldn't allocate %u bytes to load file contents!\n", (unsigned)sz);
+    }
+    else
+    {
+        size_t rlen = fread(buf, 1, sz - 1, fInput);
+        buf[rlen] = 0;
+        string contents = fnHttpServiceParser::parse_contents(string(buf));
+        free(buf);
+        mg_http_write_chunk(c, contents.data(), contents.length());
+    }
+
+    fclose(fInput);
+}
+
+/* Fetch a query variable as a string. Returns false if it isn't present.
+*/
+static bool query_str(mg_http_message *hm, const char *key, string &out)
+{
+    char buf[MAX_FILENAME_LEN * 2];
+    int len = mg_http_get_var(&hm->query, key, buf, sizeof(buf));
+    if (len < 0)
+        return false;
+    out.assign(buf, len);
+    return true;
+}
+
+/* Fetch a query variable as an integer, returning -1 when it is absent or empty.
+*/
+static int query_int(mg_http_message *hm, const char *key)
+{
+    char buf[12];
+    int len = mg_http_get_var(&hm->query, key, buf, sizeof(buf));
+    if (len <= 0)
+        return -1;
+    return atoi(buf);
+}
+
+/* Start a chunked text/html response.
+*/
+static void begin_chunked_html(mg_connection *c)
+{
+    mg_printf(c, "%s\r\n", "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n");
 }
 
 int fnHttpService::redirect_or_result(mg_connection *c, mg_http_message *hm, int result)
@@ -273,9 +364,8 @@ int fnHttpService::get_handler_print(struct mg_connection *c)
     {
         _fnwserr err = fnwserr_post_fail;
         return_http_error(c, err);
-        return -1; //ESP_FAIL;
+        return -1;
     }
-    // Get printer emulator pointer from sioP (which is now extern)
     printer_emu *currentPrinter = printer->getPrinterPtr();
 
     // Build a print output name
@@ -325,20 +415,19 @@ int fnHttpService::get_handler_print(struct mg_connection *c)
     {
         Debug_printf("Unable to open printer output\n");
         return_http_error(c, fnwserr_fileopen);
-        return -1; //ESP_FAIL;
+        return -1;
     }
 
     // Set the expected content type based on the filename/extension
     mg_printf(c, "HTTP/1.1 200 OK\r\n");
     set_file_content_type(c, filename.c_str());
 
-    // char hdrval1[60];
     if (sendAsAttachment)
     {
-        // Add a couple of attchment-specific details
+        // Add a couple of attachment-specific details
         mg_printf(c, "Content-Disposition: attachment; filename=\"%s\"\r\n", filename.c_str());
     }
-    mg_printf(c, "Content-Length: %lu\r\n\r\n", (unsigned long)FileSystem::filesize(poutput));
+    mg_printf(c, "Content-Length: %lld\r\n\r\n", (long long)FileSystem::filesize(poutput));
 
     // Finally, write the data
     // Send the file content out in chunks
@@ -347,10 +436,7 @@ int fnHttpService::get_handler_print(struct mg_connection *c)
     do
     {
         count = fread((uint8_t *)buf, 1, FNWS_SEND_BUFF_SIZE, poutput);
-        // count = currentPrinter->readFromOutput((uint8_t *)buf, FNWS_SEND_BUFF_SIZE);
         total += count;
-
-        // Debug_printf("Read %u bytes from print file\n", count);
 
         mg_send(c, buf, count);
     } while (count > 0);
@@ -365,7 +451,7 @@ int fnHttpService::get_handler_print(struct mg_connection *c)
 
     Debug_println("Print request completed");
 
-    return 0; //ESP_OK;
+    return 0;
 }
 
 int fnHttpService::get_handler_printer_status(struct mg_connection *c)
@@ -434,12 +520,9 @@ int fnHttpService::post_handler_printer_clear(struct mg_connection *c)
     PRINTER_CLASS *printer = (PRINTER_CLASS *)fnPrinters.get_ptr(0);
     printer_emu *emu = printer->getPrinterPtr();
 
-    emu->closeOutput();
+    success_is_true removed = emu->removeOutput();
     printer->reset_printer();
-
-    // Try to remove the file (may fail on some filesystems)
-    int remove_result = fsFlash.remove("/paper");
-    Debug_printf("Attempting to remove /paper, result: %d\n", remove_result);
+    Debug_printf("Attempting to remove /paper, result: %d\n", removed.is_success());
 
     mg_http_reply(c, 200, "Content-Type: application/json\r\n",
         "{\"status\":\"success\"}\n");
@@ -460,7 +543,12 @@ void fnHttpService::add_sse_client(struct mg_connection* c)
 
 void fnHttpService::remove_sse_client(struct mg_connection* c)
 {
-    m_sseClients.erase(std::remove(m_sseClients.begin(), m_sseClients.end(), c), m_sseClients.end());
+    // Called for every closed connection, not just event streams
+    auto found = std::remove(m_sseClients.begin(), m_sseClients.end(), c);
+    if (found == m_sseClients.end())
+        return;
+
+    m_sseClients.erase(found, m_sseClients.end());
     Debug_printf("SSE client disconnected, remaining clients: %d\n", m_sseClients.size());
 }
 
@@ -503,13 +591,13 @@ int fnHttpService::post_handler_config(struct mg_connection *c, struct mg_http_m
     if (fnHttpServiceConfigurator::process_config_post(hm->body.buf, hm->body.len) < 0)
     {
         return_http_error(c, fnwserr_post_fail);
-        return -1; //ESP_FAIL;
+        return -1;
     }
 
     // Redirect back to the main page
     mg_printf(c, "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\n\r\n");
 
-    return 0; //ESP_OK;
+    return 0;
 }
 
 // ─── Device password ─────────────────────────────────────────────────────────
@@ -564,44 +652,49 @@ int fnHttpService::post_handler_password(struct mg_connection *c, struct mg_http
     return 0;
 }
 
-/* Returns true when the request may proceed. Otherwise a challenge or an
-   explanatory page has already been sent and the handler should return. */
-static bool require_device_password(struct mg_connection *c, struct mg_http_message *hm)
+/* Returns true when the request may proceed. Otherwise a redirect or a 401 has
+   already been sent and the caller should stop.
+
+   With no device password set the whole web UI is open; once one is set every
+   route needs a session cookie except the login page and its static assets. */
+static bool require_session(struct mg_connection *c, struct mg_http_message *hm)
 {
     if (!fnPassword.is_set())
-    {
-        mg_http_reply(c, 403, "Content-Type: text/html\r\n", "%s", PRIVATE_NO_PASSWORD_HTML);
-        return false;
-    }
+        return true;
 
-    struct mg_str *auth = mg_http_get_header(hm, "Authorization");
-    if (auth != nullptr && auth->len > 0 && auth->len < 1024)
+    std::string uri(hm->uri.buf, hm->uri.len);
+    std::string query(hm->query.buf, hm->query.len);
+
+    if (fnSession::is_public(uri.c_str(), query.c_str()))
+        return true;
+
+    struct mg_str *cookie = mg_http_get_header(hm, "Cookie");
+    if (cookie != nullptr && cookie->len > 0 && cookie->len < 2048)
     {
-        std::string header(auth->buf, auth->len);
-        if (fnPassword.check_basic_auth(header.c_str()))
+        std::string header(cookie->buf, cookie->len);
+        if (fnPassword.check_session(fnSession::cookie_value(header.c_str(), FN_SESSION_COOKIE)))
             return true;
     }
 
-    mg_http_reply(c, 401,
-                  "WWW-Authenticate: " PRIVATE_AUTH_REALM "\r\nContent-Type: text/html\r\n",
-                  "%s", PRIVATE_UNAUTHORIZED_HTML);
+    // XHR/JSON callers get a 401 they can react to; page loads get redirected.
+    struct mg_str *accept = mg_http_get_header(hm, "Accept");
+    struct mg_str *requested_with = mg_http_get_header(hm, "X-Requested-With");
+    struct mg_str *content_type = mg_http_get_header(hm, "Content-Type");
+
+    std::string accept_str = (accept != nullptr) ? std::string(accept->buf, accept->len) : std::string();
+    std::string requested_with_str = (requested_with != nullptr) ? std::string(requested_with->buf, requested_with->len) : std::string();
+    std::string content_type_str = (content_type != nullptr) ? std::string(content_type->buf, content_type->len) : std::string();
+
+    if (fnSession::wants_json(accept_str.c_str(), requested_with_str.c_str(), content_type_str.c_str()))
+        mg_http_reply(c, 401, "Content-Type: application/json\r\n", "%s", fnSession::json_unauthorized());
+    else
+        mg_printf(c, "HTTP/1.1 303 See Other\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n",
+                  fnSession::login_url(uri, query).c_str());
     return false;
-}
-
-int fnHttpService::get_handler_private(struct mg_connection *c, struct mg_http_message *hm)
-{
-    if (!require_device_password(c, hm))
-        return -1;
-
-    mg_http_reply(c, 200, "Content-Type: text/html\r\n", "%s", PRIVATE_PAGE_HTML);
-    return 0;
 }
 
 int fnHttpService::handler_appkeys(struct mg_connection *c, struct mg_http_message *hm)
 {
-    if (!require_device_password(c, hm))
-        return -1;
-
     std::string message;
     if (hm->method.len == 4 && strncasecmp(hm->method.buf, "POST", 4) == 0)
     {
@@ -619,110 +712,385 @@ int fnHttpService::handler_appkeys(struct mg_connection *c, struct mg_http_messa
     return 0;
 }
 
+// ─── SD card file manager ────────────────────────────────────────────────────
 
-int fnHttpService::get_handler_browse(mg_connection *c, mg_http_message *hm)
+static std::string files_query_value(struct mg_http_message *hm, const char *key)
 {
-    const char prefix[] = "/browse/host/";
-    int prefixlen = sizeof(prefix) - 1;
-    int pathlen = hm->uri.len - prefixlen -1;
+    if (hm->query.len == 0 || hm->query.len > 1024)
+        return std::string();
 
-    Debug_println("Browse request handler");
-    if (pathlen >= 0 && strncmp(hm->uri.buf, prefix, hm->uri.len))
+    std::vector<char> value(hm->query.len + 1);
+    int len = mg_http_get_var(&hm->query, key, value.data(), value.size());
+    if (len <= 0)
+        return std::string(); // mg_http_get_var url-decodes for us
+    return std::string(value.data(), len);
+}
+
+static void files_send_page(struct mg_connection *c, const std::string &dir,
+                            const std::string &message)
+{
+    std::string page = FileManager::render_page(dir, message);
+    mg_http_reply(c, 200, "Content-Type: text/html\r\n", "%s", page.c_str());
+}
+
+int fnHttpService::get_handler_files(struct mg_connection *c, struct mg_http_message *hm)
+{
+    std::string dir;
+    if (!FileManager::normalize_path(files_query_value(hm, "path"), dir))
     {
-        const char *s = hm->uri.buf + prefixlen;
-        // /browse/host/{1..8}[/path/on/host...]
-        if (*s >= '1' && *s <= '8' && (pathlen == 0 || s[1] == '/'))
-        {
-            int host_slot = *s - '1';
-            fnHttpServiceBrowser::process_browse_get(c, hm, host_slot, s+1, pathlen);
-        }
-        else
-        {
-            mg_http_reply(c, 403, "", "Bad host slot\n");
-        }
+        files_send_page(c, "/", "Invalid path.");
+        return -1;
     }
-    else
+
+    files_send_page(c, dir, "");
+    return 0;
+}
+
+int fnHttpService::get_handler_files_download(struct mg_connection *c, struct mg_http_message *hm)
+{
+    std::string path;
+    if (!FileManager::normalize_path(files_query_value(hm, "path"), path) || path == "/")
     {
-        mg_http_reply(c, 403, "", "Bad browse request\n");
+        mg_http_reply(c, 400, "", "Bad path\n");
+        return -1;
     }
+
+    if (!fnSDFAT.running())
+    {
+        mg_http_reply(c, 404, "", "No SD card is mounted\n");
+        return -1;
+    }
+
+    // The SD "card" is a real directory on FujiNet-PC, so mongoose can serve
+    // the file itself - that gets us range requests and content types for free.
+    std::string full = std::string(fnSDFAT.basepath()) + path;
+    std::string name = path.substr(path.find_last_of('/') + 1);
+    std::string headers = "Content-Disposition: attachment; filename=\"" + name + "\"\r\n";
+
+    struct mg_http_serve_opts opts = {};
+    opts.extra_headers = headers.c_str();
+    mg_http_serve_file(c, hm, full.c_str(), &opts);
+    return 0;
+}
+
+int fnHttpService::post_handler_files_action(struct mg_connection *c, struct mg_http_message *hm)
+{
+    if (hm->body.len > FILEMANAGER_MAX_POST_SIZE)
+    {
+        mg_http_reply(c, 413, "", "Posted data too large\n");
+        return -1;
+    }
+
+    std::string dir = "/";
+    std::string message = FileManager::handle_action(
+        fnHttpServiceConfigurator::parse_postdata_decoded(hm->body.buf, hm->body.len), dir);
+
+    files_send_page(c, dir, message);
+    return 0;
+}
+
+int fnHttpService::post_handler_files_upload(struct mg_connection *c, struct mg_http_message *hm)
+{
+    std::string dir;
+    if (!FileManager::normalize_path(files_query_value(hm, "path"), dir))
+    {
+        files_send_page(c, "/", "Invalid path.");
+        return -1;
+    }
+
+    if (!fnSDFAT.running())
+    {
+        files_send_page(c, dir, "No SD card is mounted.");
+        return -1;
+    }
+
+    struct mg_str *ct = mg_http_get_header(hm, "Content-Type");
+    std::string content_type = (ct != nullptr) ? std::string(ct->buf, ct->len) : std::string();
+
+    MultipartFileWriter writer;
+    std::string error;
+    if (!writer.begin(content_type, dir, error))
+    {
+        files_send_page(c, dir, FileManager::html_escape(error) + ".");
+        return -1;
+    }
+
+    // Mongoose has already buffered the body, but push it through the same
+    // chunked path the ESP32 uses so both platforms exercise one parser.
+    bool ok = true;
+    for (size_t off = 0; ok && off < hm->body.len; off += FNWS_RECV_BUFF_SIZE)
+    {
+        size_t len = hm->body.len - off;
+        if (len > FNWS_RECV_BUFF_SIZE)
+            len = FNWS_RECV_BUFF_SIZE;
+        ok = writer.feed(hm->body.buf + off, len, error);
+    }
+
+    if (ok)
+        ok = writer.finish(error);
+
+    if (!ok)
+    {
+        files_send_page(c, dir, FileManager::html_escape(error) + ".");
+        return -1;
+    }
+
+    files_send_page(c, dir,
+                    "Uploaded " + writer.summary() + ".");
+    return 0;
+}
+
+
+/* Streams a host file to the client without blocking the mongoose event loop.
+   The FileSystem belongs to the fujiHost and outlives the task, so only the
+   file handle is closed here.
+*/
+class fnHttpSendFileTask : public fnTask
+{
+public:
+    fnHttpSendFileTask(fnFile *fh, mg_connection *c);
+protected:
+    virtual int start() override;
+    virtual int abort() override;
+    virtual int step() override;
+private:
+    char buf[FNWS_SEND_BUFF_SIZE];
+    fnFile * _fh;
+    mg_connection * _c;
+    size_t _filesize;
+    size_t _total;
+};
+
+fnHttpSendFileTask::fnHttpSendFileTask(fnFile *fh, mg_connection *c)
+{
+    _fh = fh;
+    _c = c;
+    _filesize = 0;
+    _total = 0;
+}
+
+int fnHttpSendFileTask::start()
+{
+    if (FileSystem::filesize(_fh).to(&_filesize).is_error())
+        _filesize = 0;
+    Debug_printf("fnHttpSendFileTask started #%d\n", _id);
+    return 0;
+}
+
+int fnHttpSendFileTask::abort()
+{
+    _c->is_draining = 1;
+    fnio::fclose(_fh); // close (and delete _fh)
+    Debug_printf("fnHttpSendFileTask aborted #%d\n", _id);
+    return 0;
+}
+
+int fnHttpSendFileTask::step()
+{
+    // Send the file content out in chunks
+    size_t count = fnio::fread((uint8_t *)buf, 1, FNWS_SEND_BUFF_SIZE, _fh);
+    _total += count;
+    mg_send(_c, buf, count);
+
+    if (count)
+        return 0; // continue
+
+    // done
+    _c->is_resp = 0;
+    fnio::fclose(_fh); // close (and delete _fh)
+    Debug_printf("Sent %lu of %lu bytes\n", (unsigned long)_total, (unsigned long)_filesize);
+
+    return 1; // task has completed
+}
+
+int fnHttpService::get_handler_dir(mg_connection *c, mg_http_message *hm)
+{
+    Debug_println("Host directory request handler");
+
+    fnHTTPD.clearErrMsg();
+
+    int hs = query_int(hm, "hostslot");
+    if (hs < 0)
+        fnHTTPD.addToErrMsg("<li>hostslot is empty</li>");
+
+    string path, pattern;
+    if (!query_str(hm, "path", path))
+        path.clear();
+    if (!query_str(hm, "pattern", pattern) || pattern.empty())
+        pattern = "*";
+
+    fnHttpBrowse::render_opts opts;
+    opts.download_links = true; // FujiNet-PC serves /download
+
+    // The listing is streamed, but a host that won't open has to be answered
+    // with the error page instead - so hold the response back until there is
+    // something to send.
+    bool header_sent = false;
+    auto emit = [c, &header_sent](const string &chunk) {
+        if (!header_sent)
+        {
+            begin_chunked_html(c);
+            send_header_footer(c, 0); // header
+            header_sent = true;
+        }
+        mg_http_write_chunk(c, chunk.data(), chunk.length());
+    };
+
+    if (!fnHttpBrowse::render_hostdir(hs, path, pattern, opts, emit))
+    {
+        fnHTTPD.addToErrMsg("<li>Could not open directory</li>");
+        send_file(c, "error_page.html");
+        return -1;
+    }
+
+    send_header_footer(c, 1);     // footer
+    mg_http_write_chunk(c, "", 0); // end of response
 
     return 0;
+}
+
+int fnHttpService::get_handler_slot(mg_connection *c, mg_http_message *hm)
+{
+    Debug_println("Drive slot request handler");
+
+    fnHTTPD.clearErrMsg();
+
+    int hs = query_int(hm, "hostslot");
+    string filename;
+
+    if (hs < 0 || !query_str(hm, "filename", filename))
+    {
+        mg_http_reply(c, 400, "", "Bad drive slot request\n");
+        return -1;
+    }
+
+    // Render into a buffer first: a cassette image needs a redirect instead of
+    // a picker, and by then the page header would already have gone out.
+    string body;
+    auto buffer = [&body](const string &chunk) { body += chunk; };
+
+    fnHttpBrowse::slot_result result = fnHttpBrowse::render_slotpicker(hs, filename, buffer);
+
+    if (result == fnHttpBrowse::slot_result::CASSETTE)
+    {
+        // Cassette image passed in, put it in the cassette slot and redirect
+        string url = "/mount?hostslot=" + to_string(hs) +
+                     "&deviceslot=" + to_string(fnHttpBrowse::CASSETTE_DEVICE_SLOT) +
+                     "&mode=" + to_string(fnHttpBrowse::CASSETTE_MOUNT_MODE) +
+                     "&filename=" + util_url_encode(filename);
+        mg_printf(c, "HTTP/1.1 303 See Other\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n", url.c_str());
+        return 0;
+    }
+
+    if (result == fnHttpBrowse::slot_result::RENDER_ERROR)
+    {
+        fnHTTPD.addToErrMsg("<li>Could not list drive slots</li>");
+        send_file(c, "error_page.html");
+        return -1;
+    }
+
+    begin_chunked_html(c);
+    send_header_footer(c, 0); // header
+    mg_http_write_chunk(c, body.data(), body.length());
+    send_header_footer(c, 1);      // footer
+    mg_http_write_chunk(c, "", 0); // end of response
+
+    return 0;
+}
+
+int fnHttpService::get_handler_download(mg_connection *c, mg_http_message *hm)
+{
+    Debug_println("Download request handler");
+
+    int hs = query_int(hm, "hostslot");
+    string filename;
+
+    if (hs < 0 || hs >= MAX_HOSTS || !query_str(hm, "filename", filename))
+    {
+        mg_http_reply(c, 400, "", "Bad download request\n");
+        return -1;
+    }
+
+    fujiHost *host = SYSTEM_BUS.theFuji->get_host(hs);
+
+    char fullpath[MAX_FILENAME_LEN];
+    fnFile *fh = host->mount().is_success()
+        ? host->fnfile_open(filename.c_str(), fullpath, sizeof(fullpath), FILE_READ)
+        : nullptr;
+
+    if (fh == nullptr)
+    {
+        Debug_printf("Couldn't open host file: %s\n", filename.c_str());
+        mg_http_reply(c, 400, "", "Failed to open file.\n");
+        return -1;
+    }
+
+    mg_printf(c, "HTTP/1.1 200 OK\r\n");
+    set_file_content_type(c, filename.c_str());
+    mg_printf(c, "Content-Length: %lld\r\n\r\n", (long long)FileSystem::filesize(fh));
+
+    // Hand the transfer off so mongoose isn't blocked while it runs
+    fnTask *task = new fnHttpSendFileTask(fh, c);
+    if (task == nullptr)
+    {
+        Debug_println("Failed to create fnHttpSendFileTask");
+        mg_http_reply(c, 400, "", "Failed to create a task\n");
+        fnio::fclose(fh);
+        return -1;
+    }
+
+    return taskMgr.submit_task(task) > 0 ? 0 : -1;
 }
 
 int fnHttpService::get_handler_swap(mg_connection *c, mg_http_message *hm)
 {
     // rotate disk images
     Debug_printf("Disk swap from webui\n");
-    theFuji->fujicmd_image_rotate();
+    SYSTEM_BUS.theFuji->fujicmd_image_rotate();
     return redirect_or_result(c, hm, 0);
 }
 
 int fnHttpService::get_handler_mount(mg_connection *c, mg_http_message *hm)
 {
+    fnHTTPD.clearErrMsg();
+
     char mountall[10] = "";
     mg_http_get_var(&hm->query, "mountall", mountall, sizeof(mountall));
+
     if (atoi(mountall))
     {
         // Mount all the things
         Debug_printf("Mount all from webui\n");
-        theFuji->fujicore_mount_all_success();
+        SYSTEM_BUS.theFuji->fujicore_mount_all_success();
+        return redirect_or_result(c, hm, 0);
     }
-    return redirect_or_result(c, hm, 0);
+
+    fnHttpBrowse::mount_params params;
+    params.host_slot = query_int(hm, "hostslot");
+    params.device_slot = query_int(hm, "deviceslot");
+    params.mode = query_int(hm, "mode");
+    params.filename_given = query_str(hm, "filename", params.filename);
+
+    fnHttpBrowse::mount_file(params);
+
+    if (!fnHTTPD.errMsgEmpty())
+    {
+        send_file(c, "error_page.html");
+    }
+    else
+    {
+        send_file(c, "redirect_to_index.html");
+    }
+
+    return 0;
 }
 
 int fnHttpService::get_handler_eject(mg_connection *c, mg_http_message *hm)
 {
-    // get "deviceslot" query variable
-    char slot_str[3] = "", mode_str[3] = "";
-    mg_http_get_var(&hm->query, "deviceslot", slot_str, sizeof(slot_str));
-    unsigned char ds = atoi(slot_str);
-
     fnHTTPD.clearErrMsg();
 
-    if (ds > MAX_DISK_DEVICES)
-    {
-        fnHTTPD.addToErrMsg("<li>deviceslot should be between 0 and 7</li>");
-    }
-    else
-    {
-#ifdef BUILD_APPLE
-        if(theFuji->get_disk(ds)->disk_dev.device_active) //set disk switched only if device was previosly mounted.
-            theFuji->get_disk(ds)->disk_dev.switched = true;
-#endif
-        theFuji->get_disk(ds)->disk_dev.unmount();
-#ifdef BUILD_ATARI
-        if (theFuji->get_disk(ds)->disk_type == MEDIATYPE_CAS || theFuji->get_disk(ds)->disk_type == MEDIATYPE_WAV)
-        {
-            platformFuji.cassette()->umount_cassette_file();
-            platformFuji.cassette()->sio_disable_cassette();
-        }
-#endif
-        theFuji->get_disk(ds)->reset();
-        Config.clear_mount(ds);
-        Config.save();
-        theFuji->populate_slots_from_config(); // otherwise they don't show up in config.
-        theFuji->get_disk(ds)->disk_dev.device_active = false;
+    fnHttpBrowse::eject_slot(query_int(hm, "deviceslot"));
 
-        // Finally, scan all device slots, if all empty, and config enabled, enable the config device.
-        if (Config.get_general_config_enabled())
-        {
-            if ((theFuji->get_disk(0)->host_slot == 0xFF) &&
-                (theFuji->get_disk(1)->host_slot == 0xFF) &&
-                (theFuji->get_disk(2)->host_slot == 0xFF) &&
-                (theFuji->get_disk(3)->host_slot == 0xFF) &&
-                (theFuji->get_disk(4)->host_slot == 0xFF) &&
-                (theFuji->get_disk(5)->host_slot == 0xFF) &&
-                (theFuji->get_disk(6)->host_slot == 0xFF) &&
-                (theFuji->get_disk(7)->host_slot == 0xFF))
-            {
-                theFuji->boot_config = true;
-#ifdef BUILD_ATARI
-                theFuji->status_wait_count = 5;
-#endif
-                theFuji->device_active = true;
-            }
-        }
-    }
     if (!fnHTTPD.errMsgEmpty())
     {
         send_file(c, "error_page.html");
@@ -738,7 +1106,7 @@ int fnHttpService::get_handler_hosts(mg_connection *c, mg_http_message *hm)
 {
     std::string response = "";
     for (int hs = 0; hs < 8; hs++) {
-        response += std::string(theFuji->get_host(hs)->get_hostname()) + "\n";
+        response += std::string(SYSTEM_BUS.theFuji->get_host(hs)->get_hostname()) + "\n";
     }
     mg_http_reply(c, 200, "", "%s", response.c_str());
     return 0;
@@ -751,11 +1119,11 @@ int fnHttpService::post_handler_hosts(mg_connection *c, mg_http_message *hm)
     char hostname[256] = "";
     mg_http_get_var(&hm->query, "hostname", hostname, sizeof(hostname));
 
-    theFuji->set_slot_hostname(atoi(hostslot), hostname);
+    SYSTEM_BUS.theFuji->set_slot_hostname(atoi(hostslot), hostname);
 
     std::string response = "";
     for (int hs = 0; hs < 8; hs++) {
-        response += std::string(theFuji->get_host(hs)->get_hostname()) + "\n";
+        response += std::string(SYSTEM_BUS.theFuji->get_host(hs)->get_hostname()) + "\n";
     }
     mg_http_reply(c, 200, "", "%s", response.c_str());
     return 0;
@@ -843,8 +1211,7 @@ int fnHttpService::get_handler_gdrive_auth(mg_connection *c, mg_http_message *)
         "&prompt=consent"
         "&client_id="    + gdrive_pct_encode(GDRIVE_CLIENT_ID) +
         "&redirect_uri=" + gdrive_pct_encode(GDRIVE_RELAY_REDIRECT_URI) +
-        "&scope="        + gdrive_pct_encode("https://www.googleapis.com/auth/drive"
-                                            " https://www.googleapis.com/auth/gmail.readonly") +
+        "&scope="        + gdrive_pct_encode(GOOGLE_OAUTH_SCOPES) +
         "&state="        + std::string(state);
 
     cJSON *out = cJSON_CreateObject();
@@ -1144,6 +1511,107 @@ int fnHttpService::post_handler_clipboard_restore(struct mg_connection *c, struc
 
 // ─── end clipboard handlers ──────────────────────────────────────────────────
 
+// ─── Login / logout handlers ─────────────────────────────────────────────────
+
+int fnHttpService::get_handler_login(struct mg_connection *c, struct mg_http_message *hm)
+{
+    std::string next;
+    char next_buf[256] = "";
+    int len = mg_http_get_var(&hm->query, "next", next_buf, sizeof(next_buf));
+    if (len > 0)
+        next = fnSession::sanitize_next(std::string(next_buf, len));
+    else
+        next = fnSession::sanitize_next("");
+
+    if (!fnPassword.is_set())
+    {
+        // No password set, redirect to the sanitized next URL
+        mg_printf(c, "HTTP/1.1 303 See Other\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n", next.c_str());
+        return 0;
+    }
+
+    struct mg_str *cookie = mg_http_get_header(hm, "Cookie");
+    if (cookie != nullptr && cookie->len > 0 && cookie->len < 2048)
+    {
+        std::string header(cookie->buf, cookie->len);
+        if (fnPassword.check_session(fnSession::cookie_value(header.c_str(), FN_SESSION_COOKIE)))
+        {
+            // Already have a valid session, redirect to the sanitized next URL
+            mg_printf(c, "HTTP/1.1 303 See Other\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n", next.c_str());
+            return 0;
+        }
+    }
+
+    // Render the login page
+    mg_http_reply(c, 200, "Content-Type: text/html\r\n", "%s", fnSession::render_login_page(next, "").c_str());
+    return 0;
+}
+
+int fnHttpService::post_handler_login(struct mg_connection *c, struct mg_http_message *hm)
+{
+    std::map<std::string, std::string> postvals =
+        fnHttpServiceConfigurator::parse_postdata_decoded(hm->body.buf, hm->body.len);
+
+    std::string next = fnSession::sanitize_next(postvals["next"]);
+    std::string token = fnPassword.login(postvals["password"]);
+
+    if (!token.empty())
+    {
+        // Success: set cookie and redirect
+        std::string cookie_header = fnSession::set_cookie(token);
+        mg_printf(c, "HTTP/1.1 303 See Other\r\nSet-Cookie: %s\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n",
+                  cookie_header.c_str(), next.c_str());
+        return 0;
+    }
+
+    // Failure: re-render with error
+    mg_http_reply(c, 401, "Content-Type: text/html\r\n", "%s",
+                  fnSession::render_login_page(next, "Incorrect password").c_str());
+    return 0;
+}
+
+int fnHttpService::post_handler_logout(struct mg_connection *c, struct mg_http_message *hm)
+{
+    fnPassword.logout();
+    std::string clear_cookie = fnSession::clear_cookie();
+    mg_printf(c, "HTTP/1.1 303 See Other\r\nSet-Cookie: %s\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n",
+              clear_cookie.c_str());
+    return 0;
+}
+
+// ─── end login/logout handlers ───────────────────────────────────────────────
+
+// ─── REST API ────────────────────────────────────────────────────────────────
+// Routing and the handlers live in httpServiceApi.cpp, shared with the ESP32
+// server; this is only the mongoose plumbing.
+
+int fnHttpService::api_handler(struct mg_connection *c, struct mg_http_message *hm)
+{
+    fnHttpApi::method m = fnHttpApi::method::OTHER;
+    if (http_method_is(hm, "GET"))
+        m = fnHttpApi::method::GET;
+    else if (http_method_is(hm, "POST"))
+        m = fnHttpApi::method::POST;
+
+    // An oversized body is passed as none, so the shared code answers 400
+    // rather than this server trying to parse an unbounded request.
+    const char *body = nullptr;
+    size_t body_len = 0;
+    if (hm->body.len > 0 && hm->body.len <= FNWS_RECV_BUFF_SIZE)
+    {
+        body = hm->body.buf;
+        body_len = hm->body.len;
+    }
+
+    fnHttpApi::response r = fnHttpApi::handle(string(hm->uri.buf, hm->uri.len), m, body, body_len);
+    mg_http_reply(c, r.status,
+                  "Content-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n",
+                  "%s", r.body.c_str());
+    return r.status < 400 ? 0 : -1;
+}
+
+// ─── end REST API ────────────────────────────────────────────────────────────
+
 void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
 {
     static const char *s_root_dir = "data/www";
@@ -1151,6 +1619,11 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
     if (ev == MG_EV_HTTP_MSG)
     {
         struct mg_http_message *hm = (struct mg_http_message *) ev_data;
+        if (!require_session(c, hm))
+        {
+            c->is_resp = 0;
+            return;
+        }
         if (mg_match(hm->uri, mg_str("/test"), NULL))
         {
             // test handler
@@ -1196,15 +1669,51 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
             else
                 mg_http_reply(c, 405, "", "Method Not Allowed\n");
         }
-        else if (mg_match(hm->uri, mg_str("/private"), NULL))
+        else if (mg_match(hm->uri, mg_str("/login"), NULL))
         {
-            // password-protected page
-            get_handler_private(c, hm);
+            // login page and handler
+            if (http_method_is(hm, "GET"))
+                get_handler_login(c, hm);
+            else if (http_method_is(hm, "POST"))
+                post_handler_login(c, hm);
+            else
+                mg_http_reply(c, 405, "", "Method Not Allowed\n");
+        }
+        else if (mg_match(hm->uri, mg_str("/logout"), NULL))
+        {
+            // logout handler
+            if (http_method_is(hm, "POST"))
+                post_handler_logout(c, hm);
+            else
+                mg_http_reply(c, 405, "", "Method Not Allowed\n");
         }
         else if (mg_match(hm->uri, mg_str("/appkeys"), NULL))
         {
             // password-protected app key manager
             handler_appkeys(c, hm);
+        }
+        else if (mg_match(hm->uri, mg_str("/files"), NULL))
+        {
+            // password-protected SD card file manager
+            get_handler_files(c, hm);
+        }
+        else if (mg_match(hm->uri, mg_str("/files/download"), NULL))
+        {
+            get_handler_files_download(c, hm);
+        }
+        else if (mg_match(hm->uri, mg_str("/files/action"), NULL))
+        {
+            if (hm->method.len == 4 && strncasecmp(hm->method.buf, "POST", 4) == 0)
+                post_handler_files_action(c, hm);
+            else
+                mg_http_reply(c, 405, "", "Method Not Allowed\n");
+        }
+        else if (mg_match(hm->uri, mg_str("/files/upload"), NULL))
+        {
+            if (hm->method.len == 4 && strncasecmp(hm->method.buf, "POST", 4) == 0)
+                post_handler_files_upload(c, hm);
+            else
+                mg_http_reply(c, 405, "", "Method Not Allowed\n");
         }
         else if (mg_match(hm->uri, mg_str("/print"), NULL))
         {
@@ -1217,7 +1726,7 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
         }
         else if (mg_match(hm->uri, mg_str("/printer/clear"), NULL))
         {
-            if (mg_casecmp(hm->method.buf, "POST") == 0)
+            if (http_method_is(hm, "POST"))
                 post_handler_printer_clear(c);
             else
                 mg_http_reply(c, 405, "", "Method Not Allowed\n");
@@ -1226,19 +1735,42 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
         {
             get_handler_printer_events(c);
         }
+        else if (mg_match(hm->uri, mg_str("/hsdir"), NULL))
+        {
+            // host directory listing handler
+            get_handler_dir(c, hm);
+        }
+        else if (mg_match(hm->uri, mg_str("/dslot"), NULL))
+        {
+            // drive slot picker handler
+            get_handler_slot(c, hm);
+        }
+        else if (mg_match(hm->uri, mg_str("/download"), NULL))
+        {
+            // host file download handler
+            get_handler_download(c, hm);
+        }
         else if (mg_match(hm->uri, mg_str("/browse/#"), NULL))
         {
-            // browse handler
-            get_handler_browse(c, hm);
+            // the host browser moved to /hsdir - keep old links working
+            const char prefix[] = "/browse/host/";
+            const size_t prefixlen = sizeof(prefix) - 1;
+            const char *s = hm->uri.buf + prefixlen;
+
+            if (hm->uri.len > prefixlen && *s >= '1' && *s <= '8')
+                mg_printf(c, "HTTP/1.1 303 See Other\r\nLocation: /hsdir?hostslot=%d\r\n"
+                             "Content-Length: 0\r\n\r\n", *s - '1');
+            else
+                mg_http_reply(c, 403, "", "Bad browse request\n");
         }
         else if (mg_match(hm->uri, mg_str("/swap"), NULL))
         {
-            // browse handler
+            // disk rotation handler
             get_handler_swap(c, hm);
         }
         else if (mg_match(hm->uri, mg_str("/mount"), NULL))
         {
-            // browse handler
+            // mount handler
             get_handler_mount(c, hm);
         }
         else if (mg_match(hm->uri, mg_str("/unmount"), NULL))
@@ -1265,7 +1797,7 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
             }
         }
         else if (mg_match(hm->uri, mg_str("/hosts"), NULL)) {
-            if (mg_casecmp(hm->method.buf, "POST") == 0)
+            if (http_method_is(hm, "POST"))
                 post_handler_hosts(c, hm);
             else
                 get_handler_hosts(c, hm);
@@ -1315,8 +1847,13 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
         {
             get_handler_onedrive_poll(c, hm);
         }
+        // REST API - one catch-all; routing lives in httpServiceApi.cpp
+        else if (mg_match(hm->uri, mg_str(FN_API_ROOT "/#"), NULL))
+        {
+            api_handler(c, hm);
+        }
         else
-        // default handler, serve static content of www firectory
+        // default handler, serve static content of www directory
         {
             struct mg_http_serve_opts opts = {s_root_dir, NULL};
             mg_http_serve_dir(c, (mg_http_message*)ev_data, &opts);
@@ -1348,7 +1885,6 @@ struct mg_mgr * fnHttpService::start_server(serverstate &srvstate)
 
     Debug_printf("Starting web server %s\n", s_listening_address.c_str());
 
-    // mg_log_set(MG_LL_DEBUG);
     mg_mgr_init(&s_mgr);
 
     if ((c = mg_http_listen(&s_mgr, s_listening_address.c_str(), cb, &s_mgr)) != nullptr)
@@ -1374,11 +1910,6 @@ void fnHttpService::start()
         return;
     }
 
-    // Register event notifications to let us know when WiFi is up/down
-    // Missing the constants used here.  Need to find that...
-    // esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &connect_handler, &(state.hServer));
-    // esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &disconnect_handler, &(state.hServer));
-
     // Go ahead and attempt starting the server for the first time
     start_server(state);
 }
@@ -1388,7 +1919,6 @@ void fnHttpService::stop()
     if (state.hServer != nullptr)
     {
         Debug_println("Stopping web service");
-        // httpd_stop(state.hServer);
         mg_mgr_free(state.hServer);
         state._FS = nullptr;
         state.hServer = nullptr;

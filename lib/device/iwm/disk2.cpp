@@ -13,15 +13,13 @@
 
 #define NS_PER_BIT_TIME 125
 #define BLANK_TRACK_LEN 6400
+// The head steps a quarter track at a time across 40 tracks
+constexpr int DISK2_QUARTER_TRACKS = 160;
 
 const int8_t phase2seq[16] = {-1, 0, 2, 1, 4, -1, 3, -1, 6, 7, -1, -1, 5, -1, -1, -1};
 const int8_t seq2steps[8] = {0, 1, 2, 3, 0, -3, -2, -1};
 
 iwmDisk2::~iwmDisk2()
-{
-}
-
-void iwmDisk2::shutdown()
 {
 }
 
@@ -42,54 +40,28 @@ void iwmDisk2::init()
   device_active = false;
 }
 
-mediatype_t iwmDisk2::mount_file(fnFile *f, uint32_t disksize, mediatype_t disk_type)
+error_is_true iwmDisk2::mount(fnFile *fileh, const char *filename, uint32_t /*disksize*/,
+                              disk_access_flags_t access_mode, fujiHost *host)
 {
-  mediatype_t mt = MEDIATYPE_UNKNOWN;
+  Debug_printf("disk MOUNT %s\n", filename);
 
-  // Debug_printf("disk MOUNT %s\n", filename);
+  unmount();
 
-  // Destroy any existing MediaType
-  if (_disk != nullptr)
+  _media = Formats::open<FluxMedia>(filename, fileh, host,
+                                    !(access_mode & DISK_ACCESS_MODE_WRITE));
+  if (_media == nullptr)
   {
-    delete _disk;
-    _disk = nullptr;
+    Debug_printf("\nUnsupported Media Type for DiskII");
+    device_active = false;
+    isConfigDevice = false;
+    RETURN_ERROR_AS_TRUE();
   }
 
-  switch (disk_type)
-    {
-    case MEDIATYPE_WOZ:
-        Debug_printf("\nMounting Media Type WOZ");
-        device_active = true;
-        _disk = new MediaTypeWOZ();
-        mt = ((MediaTypeWOZ *)_disk)->mount(f, disksize);
-        break;
-    case MEDIATYPE_DO:
-    case MEDIATYPE_PO:
-        Debug_printf("\nMounting Media Type DSK");
-        device_active = true;
-        _disk = new MediaTypeDSK();
-        _disk->_mediatype = disk_type;
-        mt = ((MediaTypeDSK *)_disk)->mount(f, disksize);
-        break;
-    default:
-        Debug_printf("\r\nUnsupported Media Type for DiskII");
-        mt = MEDIATYPE_UNKNOWN;
-        break;
-    }
+  device_active = true;
+  _media_ready = true;
+  change_track(0); // initialize spi buffer
 
-    if (mt == MEDIATYPE_WOZ) {
-        change_track(0); // initialize spi buffer
-    } else {
-        Debug_printf("\nMedia Type UNKNOWN - no mount in disk2.cpp");
-        device_active = false;
-    }
-
-    return mt;
-}
-
-void iwmDisk2::unmount()
-{
-
+  RETURN_SUCCESS_AS_FALSE();
 }
 
 error_is_true iwmDisk2::write_blank(fnFile *f, uint16_t sectorSize, uint16_t numSectors)
@@ -111,23 +83,46 @@ success_is_true IRAM_ATTR iwmDisk2::move_head()
     int idx = (phase2seq[newphases] - phase2seq[oldphases] + 8) % 8;
     delta = seq2steps[idx];
 
-    //phases_lut[oldphases][newphases];
     old_pos = track_pos;
     track_pos += delta;
     if (track_pos < 0)
     {
       track_pos = 0;
     }
-    else if (track_pos > MAX_TRACKS-1)
+    else if (track_pos > DISK2_QUARTER_TRACKS-1)
     {
-      track_pos = MAX_TRACKS-1;
+      track_pos = DISK2_QUARTER_TRACKS-1;
     }
     oldphases = newphases;
   }
   RETURN_SUCCESS_IF(delta != 0);
 }
 
+void iwmDisk2::unmount()
+{
+  retire_media();
+  iwmDisk::unmount();
+}
+
+// Stops new change_track() uses of the media, then waits out the ones in flight (the head-step ISR
+// runs on the other core)
+void iwmDisk2::retire_media()
+{
+  _media_ready = false;
+  while (_media_users != 0)
+  {
+  }
+}
+
 void IRAM_ATTR iwmDisk2::change_track(int indicator)
+{
+  ++_media_users;
+  if (_media_ready)
+    copy_track_from_media(indicator);
+  --_media_users;
+}
+
+void IRAM_ATTR iwmDisk2::copy_track_from_media(int indicator)
 {
   if (!device_active)
     return;
@@ -135,40 +130,31 @@ void IRAM_ATTR iwmDisk2::change_track(int indicator)
   if ((old_pos == track_pos) && indicator) // indicator=0 - always copy track, used for swapping drives
     return;
 
-  // should only copy track data over if it's changed
-  assert(_disk != NULL);
-  assert(old_pos >= 0 && old_pos < MAX_TRACKS);
-  assert(track_pos >= 0 && track_pos < MAX_TRACKS);
-  if ((((MediaTypeWOZ *)_disk)->trackmap(old_pos) == ((MediaTypeWOZ *)_disk)->trackmap(track_pos)) && indicator)
+  // The head can still step after an eject has freed the media
+  if (_media == nullptr)
     return;
 
-#ifndef DEV_RELAY_SLIP
-  // need to tell diskii_xface the number of bits in the track
-  // and where the track data is located so it can convert it
-  if (((MediaTypeWOZ *)_disk)->trackmap(track_pos) != 255)
-  {
-    TRK_bitstream *bitstream = ((MediaTypeWOZ *)_disk)->get_track(track_pos);
-    diskii_xface.copy_track(
-        bitstream->data,
-        bitstream->len_bytes,
-        bitstream->len_bits,
-        NS_PER_BIT_TIME * ((MediaTypeWOZ *)_disk)->optimal_bit_timing);
-    // This printf nudges timing too much.
-    // Debug_printf("\nCopy track: %d", track_pos);
-  }
+  // should only copy track data over if it's changed
+  assert(old_pos >= 0 && old_pos < DISK2_QUARTER_TRACKS);
+  assert(track_pos >= 0 && track_pos < DISK2_QUARTER_TRACKS);
+  const FluxTrack *track = d2Media().track(track_pos, 0);
+  if (d2Media().track(old_pos, 0) == track && indicator)
+    return;
+
+  int bitPeriod = NS_PER_BIT_TIME * d2Media().bitTiming();
+  if (track != nullptr)
+    diskii_xface.copy_track(track->bits, (track->bitCount + 7) / 8, track->bitCount,
+                            bitPeriod);
   else
-    diskii_xface.copy_track(
-        nullptr,
-        BLANK_TRACK_LEN,
-        BLANK_TRACK_LEN * 8,
-        NS_PER_BIT_TIME * ((MediaTypeWOZ *)_disk)->optimal_bit_timing);
-#endif // !SLIP
-  // Since the empty track has no data, and therefore no length, using a fake length of 51,200 bits (6400 bytes) works very well.
+    // An empty track has no length, and a fake 51,200 bits works very well
+    diskii_xface.copy_track(nullptr, BLANK_TRACK_LEN, BLANK_TRACK_LEN * 8, bitPeriod);
 }
 
-error_is_true iwmDisk2::write_sector(int track, int sector, uint8_t* buffer)
+error_is_true iwmDisk2::writeBits(int quarterTrack, uint32_t startBit, const uint8_t *bits,
+                                  uint32_t bitCount)
 {
-  return _disk->write_sector(track, sector, buffer);
+  RETURN_ERROR_IF(_media == nullptr);
+  return d2Media().writeBits(static_cast<uint8_t>(quarterTrack), 0, startBit, bits, bitCount);
 }
 
 #endif /* !SLIP */

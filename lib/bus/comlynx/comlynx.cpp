@@ -5,139 +5,29 @@
  */
 #include "comlynx.h"
 #include "netstream.h"
-
-#include "../../include/debug.h"
-
 #include "fnSystem.h"
-#include "fnDNS.h"
+#include "fnConfig.h"
 #include "led.h"
-#include <cstring>
+#include "utils.h"
+#include "debug.h"
+
+#ifdef ESP_PLATFORM
+#define SERIAL_DEVICE PIN_BUS_UART
+#else /* !ESP_PLATFORM */
+#define SERIAL_DEVICE Config.get_serial_port()
+#endif /* ESP_PLATFORM */
 
 //#define IDLE_TIME 500 // Idle tolerance in microseconds (roughly three characters at 62500 baud)
 
 
-uint8_t comlynx_checksum(uint8_t *buf, unsigned short len)
-{
-    uint8_t checksum = 0x00;
-
-    for (unsigned short i = 0; i < len; i++)
-        checksum ^= buf[i];
-
-    return checksum;
-}
-
-void virtualDevice::comlynx_send(uint8_t b)
-{
-    //Debug_printf("comlynx_send_buffer - %X\n", b);
-
-    // Wait for idle only when in netstream mode
-    if (SYSTEM_BUS.netstreamActive())
-        SYSTEM_BUS.wait_for_idle();
-
-    // Write the byte
-    SYSTEM_BUS.write(b);
-}
-
-void virtualDevice::comlynx_send_buffer(uint8_t *buf, unsigned short len)
-{
-    Debug_printf("comlynx_send_buffer - len:%d\n", len);
-
-    // Wait for idle only when in netstream mode
-    if (SYSTEM_BUS.netstreamActive())
-        SYSTEM_BUS.wait_for_idle();
-
-    SYSTEM_BUS.write(buf, len);
-}
-
-bool virtualDevice::comlynx_recv_ck()
-{
-    uint8_t recv_ck, ck;
-
-
-    while (SYSTEM_BUS.available() <= 0)
-        fnSystem.yield();
-
-    // get checksum
-    recv_ck = SYSTEM_BUS.read();
-
-    ck = comlynx_checksum(recvbuffer, recvbuffer_len);
-
-    if (recv_ck == ck)
-        return true;
-    else
-        return false;
-}
-
-uint8_t virtualDevice::comlynx_recv()
-{
-    uint8_t b;
-
-    while (SYSTEM_BUS.available() <= 0)
-        fnSystem.yield();
-
-    b = SYSTEM_BUS.read();
-
-    // Add to receive buffer
-    recvbuffer[recvbuffer_len] = b;
-    recvbuffer_len++;
-
-    //Debug_printf("comlynx_recv: %x\n", b);
-    return b;
-}
-
-uint16_t virtualDevice::comlynx_recv_length()
-{
-    unsigned short l = 0;
-    l = comlynx_recv() << 8;
-    l |= comlynx_recv();
-
-    if (l > 1024)
-        l = 1024;
-
-    // Reset recv buffer
-    recvbuffer_len = 0;
-    recvbuf_pos = &recvbuffer[0];
-
-    return l;
-}
-
-void virtualDevice::comlynx_send_length(uint16_t l)
-{
-    comlynx_send(l >> 8);
-    comlynx_send(l & 0xFF);
-
-    #ifdef DEBUG
-        Debug_printf("comlynx_send_length - len:%ld\n", (long int)l);
-    #endif
-}
-
-unsigned short virtualDevice::comlynx_recv_buffer(uint8_t *buf, unsigned short len)
-{
-    unsigned short b;
-
-    b = SYSTEM_BUS.read(buf, len);
-
-    // Add to receive buffer
-    memcpy(recvbuffer, buf, len);
-    recvbuffer_len = len;               // length of payload
-    recvbuf_pos = &recvbuffer[0];       // pointer into payload
-
-    return(b);
-}
-
 void virtualDevice::reset()
 {
-    Debug_printf("No Reset implemented for device %u\n", _devnum);
+    Debug_printf("No Reset implemented for device %u\n", (uint8_t) id());
 }
 
-void virtualDevice::comlynx_response_ack()
+fujiDeviceID_t virtualDevice::id()
 {
-    comlynx_send(FUJICMD_ACK);
-}
-
-void virtualDevice::comlynx_response_nack()
-{
-    comlynx_send(FUJICMD_NAK);
+    return SYSTEM_BUS.fujiIDForDevice(this);
 }
 
 bool systemBus::wait_for_idle()
@@ -150,14 +40,14 @@ bool systemBus::wait_for_idle()
     //
     // Check that the bus is truly idle for the whole duration, and then we can start sending?
 
-    start = esp_timer_get_time();
+    start = GET_TIMESTAMP();
 
     do {
-        current = esp_timer_get_time();
+        current = GET_TIMESTAMP();
         dur = current - start;
 
         // Did we get any data in the FIFO while waiting?
-        if (SYSTEM_BUS.available() > 0)
+        if (_port->available() > 0)
             return false;
 
     } while (dur < COMLYNX_IDLE_TIME);
@@ -173,57 +63,72 @@ bool systemBus::netstreamActive() const
     return _streamDev != nullptr && _streamDev->netstreamActive;
 }
 
-void virtualDevice::comlynx_process()
+void virtualDevice::comlynx_process(const FujiLynxPacket &packet)
 {
-    fnDebugConsole.printf("comlynx_process() not implemented yet for this device.\n");
+    Debug_printf("comlynx_process() not implemented yet for this device.\n");
 }
 
 void systemBus::_comlynx_process_cmd()
 {
-    uint8_t d;
+    fujiDeviceID_t dev;
+    u16be_t len;
+    ByteBuffer buffer, payload;
+    uint8_t ck;
+    size_t rlen;
 
-    d = SYSTEM_BUS.read();
+    buffer.resize(3, 0);
+    rlen = _port->read(buffer.data(), buffer.size());
+    if (rlen != buffer.size())
+    {
+        Debug_printf("failed to read packet header\n");
+        sendNakPacket();
+        return;
+    }
+
+    memcpy(&len, buffer.data() + 1, sizeof(len));
+    payload.resize(len, 0);
+    rlen = _port->read(payload.data(), payload.size());
+    if (rlen != payload.size())
+        payload.resize(rlen);
+    buffer.insert(buffer.end(), payload.begin(), payload.end());
+    buffer.push_back(_port->read());
+
+    Debug_printf("Received packet\n%s", util_hexdump(buffer.data(), buffer.size()).c_str());
+
+    auto tmpPacket = FujiLynxPacket::fromSerialized(buffer);
+    if (!tmpPacket)
+    {
+        Debug_printf("bad packet\n");
+        sendNakPacket();
+        _port->discardInput();
+        goto done;
+    }
+
+    sendAckPacket();
 
     for (auto devicep : _daisyChain)
     {
-        if (d == devicep->_devnum)
+        if (tmpPacket->device() == devicep->id())
         {
-            //_activeDev = devicep;
-            // handle command
-            //_activeDev->sio_process(tempFrame.commanddata, tempFrame.checksum);
+            _activeDev = devicep;
+            _activePacket = tmpPacket.get();
 
             #ifdef DEBUG
             Debug_println("---");
-            Debug_printf("comlynx_process_cmd - dev:%X\n", d);
+            Debug_printf("comlynx_process_cmd - dev:%X\n", (uint8_t) tmpPacket->device());
             #endif
 
             // turn on Comlynx Indicator LED
             fnLedManager.set(eLed::LED_BUS, true);
-            devicep->comlynx_process();
+            devicep->comlynx_process(*tmpPacket);
             // turn off Comlynx Indicator LED
             fnLedManager.set(eLed::LED_BUS, false);
+            assert(_transaction_state == TRANS_STATE::INVALID);
         }
     }
 
-    // Find device ID and pass control to it
-    /*if (_daisyChain.count(d) < 1)
-    {
-    }
-    else if (_daisyChain[d]->device_active == true)
-    {
-     #ifdef DEBUG
-        Debug_println("---");
-        Debug_printf("comlynx_process_cmd - dev:%X\n", d);
-    #endif
-
-        // turn on Comlynx Indicator LED
-        fnLedManager.set(eLed::LED_BUS, true);
-        _daisyChain[d]->comlynx_process();
-        // turn off Comlynx Indicator LED
-        fnLedManager.set(eLed::LED_BUS, false);
-    }*/
-
-    SYSTEM_BUS.flush();
+ done:
+    _port->flushOutput();
 }
 
 void systemBus::_comlynx_process_queue()
@@ -240,7 +145,7 @@ void systemBus::service()
             _streamDev->comlynx_handle_netstream();
     }
     // Process anything waiting
-    else if (SYSTEM_BUS.available() > 0)
+    else if (_port->available() > 0)
         _comlynx_process_cmd();
 }
 
@@ -251,20 +156,34 @@ void systemBus::setup()
     // Set up NetStream device
     //_streamDev = new lynxnetstream();
 
-    // Set up UART
-    _port.begin(ChannelConfig()
-                .deviceID(FN_UART_BUS)
-                .baud(COMLYNX_BAUDRATE)
-                .parity(UART_PARITY_ODD)
-                .halfDuplex(true)
-                );
+    if (Config.get_boip_enabled())
+    {
+        Debug_printf("RS232 SETUP: BOIP host: %s\n", Config.get_boip_host().c_str());
+        _boip.begin(BoIPConfig()
+                    .hostName(Config.get_boip_host())
+                    .portNum(Config.get_boip_port())
+                    );
+        _port = &_boip;
+    }
+    else {
+        // Set up UART
+        _serial.begin(ChannelConfig()
+                      .deviceID(SERIAL_DEVICE)
+                      .baud(COMLYNX_BAUDRATE)
+#ifdef ESP_PLATFORM
+                      .parity(UART_PARITY_ODD)
+                      .halfDuplex(true)
+#endif /* ESP_PLATFORM */
+                      );
+        _port = &_serial;
+    }
 }
 
 void systemBus::shutdown()
 {
     for (auto devicep : _daisyChain)
     {
-        Debug_printf("Shutting down device %02x\n", devicep->id());
+        Debug_printf("Shutting down device %02x\n", (uint8_t) devicep->id());
         devicep->shutdown();
     }
     Debug_printf("All devices shut down.\n");
@@ -272,79 +191,19 @@ void systemBus::shutdown()
 
 void systemBus::addDevice(virtualDevice *pDevice, fujiDeviceID_t device_id)
 {
-    Debug_printf("Adding device: %02X\n", device_id);
+    Debug_printf("Adding device: %02X\n", (uint8_t) device_id);
 
-    if (device_id == FUJI_DEVICEID_FUJINET)
-    {
-        _fujiDev = (lynxFuji *)pDevice;
-    }
-    else if (device_id >= FUJI_DEVICEID_NETWORK && device_id <= FUJI_DEVICEID_NETWORK_LAST)
-    {
-        _netDev[device_id - FUJI_DEVICEID_NETWORK] = (lynxNetwork*)pDevice;
-    }
-    else if (device_id == FUJI_DEVICEID_PRINTER)
-    {
-        _printerDev = (lynxPrinter *)pDevice;
-    }
-    else if (device_id == FUJI_DEVICEID_MIDI)
+    if (device_id == FUJI_DEVICEID::MIDI)
     {
         _streamDev = (lynxNetStream *)pDevice;
     }
-
-    pDevice->_devnum = device_id;
-    _daisyChain.push_front(pDevice);
-}
-
-void systemBus::remDevice(virtualDevice *pDevice)
-{
-    _daisyChain.remove(pDevice);
-}
-
-void systemBus::remDevice(fujiDeviceID_t device_id)
-{
-}
-
-int systemBus::numDevices()
-{
-      int i = 0;
-    //__BEGIN_IGNORE_UNUSEDVARS
-    for (auto devicep : _daisyChain)
-        i++;
-    return i;
-    //__END_IGNORE_UNUSEDVARS
-}
-
-void systemBus::changeDeviceId(virtualDevice *p, int device_id)
-{
-    for (auto devicep : _daisyChain)
-    {
-        if (devicep == p)
-            devicep->_devnum = (fujiDeviceID_t) device_id;
-    }
-}
-
-virtualDevice *systemBus::deviceById(fujiDeviceID_t device_id)
-{
-    for (auto devicep : _daisyChain)
-    {
-        if (devicep->_devnum == device_id)
-            return devicep;
-    }
-    return nullptr;
+    _daisyChain.addDevice(pDevice, device_id);
 }
 
 void systemBus::reset()
 {
     for (auto devicep : _daisyChain)
         devicep->reset();
-}
-
-void systemBus::enableDevice(fujiDeviceID_t device_id)
-{
-}
-
-void systemBus::disableDevice(fujiDeviceID_t device_id)
-{
 }
 
 void systemBus::setStreamHost(const char *hostname, int port)
@@ -436,77 +295,109 @@ void systemBus::setRedeyeGameRemap(uint32_t remap)
     }
 }
 
-void virtualDevice::transaction_begin(transState_t expectMoreData)
+void systemBus::transaction_accept(transState_t expectMoreData)
 {
+    assert(_transaction_state == TRANS_STATE::INVALID);
+    _transaction_state = expectMoreData;
 }
 
-void virtualDevice::transaction_complete()
+void systemBus::transaction_success()
 {
+    assert(_transaction_state == TRANS_STATE::NO_GET || _transaction_state == TRANS_STATE::DID_GET);
     Debug_println("transaction_complete - sent ACK");
-    comlynx_response_ack();
+    sendAckPacket();
+    _transaction_state = TRANS_STATE::INVALID;
 }
 
-void virtualDevice::transaction_error()
+void systemBus::transaction_error()
 {
     Debug_println("transaction_error - send NAK");
-    comlynx_response_nack();
+    sendNakPacket();
 
     // throw away any waiting bytes
-    while (SYSTEM_BUS.available() > 0)
-        SYSTEM_BUS.read();
+    _port->discardInput();
+    _transaction_state = TRANS_STATE::INVALID;
 }
 
-success_is_true virtualDevice::transaction_get(void *data, size_t len)
+size_result_t systemBus::transaction_get(void *data, size_t len)
 {
-    size_t remaining = recvbuffer_len - (recvbuf_pos - recvbuffer);
-    size_t to_copy = (len > remaining) ? remaining : len;
-
-    memcpy(data, recvbuf_pos, to_copy);
-    recvbuf_pos += to_copy;
-
-    RETURN_SUCCESS_IF(to_copy != 0);
+    assert(_transaction_state == TRANS_STATE::WILL_GET);
+    _transaction_state = TRANS_STATE::DID_GET;
+    // An empty payload (a cleared login, for one) copies nothing and is not a failure.
+    const auto &payload = _activePacket->data();
+    if (!payload.has_value())
+        RETURN_SIZE(0);
+    auto to_copy = std::min<size_t>(len, payload->size());
+    std::copy(payload->begin(), payload->begin() + to_copy, static_cast<uint8_t *>(data));
+    RETURN_SIZE(to_copy);
 }
 
-void virtualDevice::transaction_put(const void *data, size_t len, bool err)
+void systemBus::transaction_send(const void *data, size_t len, bool err)
 {
-    uint8_t b;
+    const uint8_t *ptr = reinterpret_cast<const uint8_t *>(data);
 
-    // set response buffer
-    memcpy(response, data, len);
-    response_len = len;
+    assert(_transaction_state == TRANS_STATE::NO_GET);
 
     // send all data back to Lynx
-    uint8_t ck = comlynx_checksum(response, response_len);
-    comlynx_send_length(response_len);
-    comlynx_send_buffer(response, response_len);
-    comlynx_send(ck);
+    FujiLynxPacket packet(CMD::FUJI_SEND_RESPONSE, ByteBuffer(ptr, ptr + len));
+    writeBusPacket(packet);
+    _transaction_state = TRANS_STATE::INVALID;
+    return;
+}
 
-    // get ACK or NACK from Lynx, we're ignoring currently
-    uint8_t r = comlynx_recv();
-    #ifdef DEBUG
-        if (r == FUJICMD_ACK)
-            Debug_println("transaction_put - Lynx ACKed");
+void systemBus::writeBusPacket(const FujiLynxPacket &packet)
+{
+    auto encoded = packet.serialize();
+#ifdef DEBUG_RAW_PACKET
+    Debug_printf("Sending reply\n%s", util_hexdump(encoded.data(), encoded.size()).c_str());
+#endif // DEBUG_RAW_PACKET
+    _port->write(encoded.data(), encoded.size());
+
+    if (packet.command() == CMD::FUJI_SEND_RESPONSE)
+    {
+        // get ACK or NACK from Lynx, we're ignoring currently
+        fujiCommandID_t r = (fujiCommandID_t) _port->read();
+#ifdef DEBUG
+        if (r == CMD::FUJI_ACK)
+            Debug_println("writeBusPacket - Lynx ACKed");
         else
-            Debug_println("transaction put - Lynx NAKed");
-    #endif
+            Debug_printf("writeBusPacket - Lynx NAKed 0x%02x\n", (uint8_t) r);
+#endif
+    }
 
     return;
 }
 
+void systemBus::sendAckPacket()
+{
+    writeBusPacket(FujiLynxPacket(CMD::FUJI_ACK));
+}
+
+void systemBus::sendNakPacket()
+{
+    writeBusPacket(FujiLynxPacket(CMD::FUJI_NAK));
+}
 
 void systemBus::change_baud(int32_t baud)
 {
-    _port.flushOutput();
-    _port.begin(ChannelConfig()
-                .deviceID(FN_UART_BUS)
-                .baud(baud)
-                .parity(UART_PARITY_ODD)
-                );
+    _port->flushOutput();
+    if (_port == &_serial)
+    {
+        _serial.begin(ChannelConfig()
+                      .deviceID(SERIAL_DEVICE)
+                      .baud(baud)
+#ifdef ESP_PLATFORM
+                      .parity(UART_PARITY_ODD)
+#endif /* ESP_PLATFORM */
+                      );
+    }
 
+#ifdef ESP_PLATFORM
     vTaskDelay(pdMS_TO_TICKS(10));
+#endif /* ESP_PLATFORM */
 
-    //uart_set_baudrate(FN_UART_BUS, baud);
-    //_port.setBaudrate(baud);
+    //uart_set_baudrate(PIN_BUS_UART, baud);
+    //_port->setBaudrate(baud);
 }
 
 #endif /* BUILD_LYNX */

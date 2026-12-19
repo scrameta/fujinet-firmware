@@ -3,9 +3,14 @@
 
 #include <cstddef>
 
-#if defined(BUILD_ATARI) || defined(BUILD_APPLE) || defined(BUILD_COCO) || defined(BUILD_RS232) || (defined(BUILD_ADAM) && !defined(ESP_PLATFORM))
+// Already defined means the build is forcing stdio (unit tests do this)
+#ifndef FNIO_IS_STDIO
+
+#if defined(BUILD_ATARI) || defined(BUILD_APPLE) || defined(BUILD_COCO) || defined(BUILD_RS232) || (defined(BUILD_ADAM) && !defined(ESP_PLATFORM)) \
+    || (defined(BUILD_IEC) && !defined(ESP_PLATFORM))
   // ATARI and APPLE was already ported to use fnio
   // ADAM uses fnio on PC only (TNFS needs FileHandler); ESP ADAM keeps stdio.
+  // IEC likewise: its PC drives read mounted images through the FileHandler.
   // set FNIO_IS_STDIO to force stdio
 
   // for testing/debugging, it is possible to switch to stdio
@@ -18,6 +23,8 @@
   // all other platforms use stdio (not yet prepared for fnio)
   #define FNIO_IS_STDIO
 #endif
+
+#endif // FNIO_IS_STDIO not forced by the build
 
 
 #ifdef FNIO_IS_STDIO
@@ -33,7 +40,7 @@ namespace fnio
 {
 
 #ifdef FNIO_IS_STDIO
-    static inline size_t fread(void *ptr, size_t size, size_t n, fnFile *f) 
+    static inline size_t fread(void *ptr, size_t size, size_t n, fnFile *f)
     { return std::fread(ptr, size, n, f); }
 
     static inline size_t fwrite(const void *ptr, size_t size, size_t n, fnFile *f)
@@ -64,7 +71,7 @@ namespace fnio
     { (void)f; }
 
 #else
-    static inline size_t fread(void *ptr, size_t size, size_t n, fnFile *f) 
+    static inline size_t fread(void *ptr, size_t size, size_t n, fnFile *f)
     { return f->read(ptr, size, n); }
 
     static inline size_t fwrite(const void *ptr, size_t size, size_t n, fnFile *f)

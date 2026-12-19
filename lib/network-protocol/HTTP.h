@@ -19,13 +19,13 @@
 #undef DELETE
 #endif
 
-enum netProtoHTTPChannelMode_t {
-    HTTP_CHANMODE_BODY            = 0,
-    HTTP_CHANMODE_COLLECT_HEADERS = 1,
-    HTTP_CHANMODE_GET_HEADERS     = 2,
-    HTTP_CHANMODE_SET_HEADERS     = 3,
-    HTTP_CHANMODE_SET_POST_DATA   = 4,
-};
+typedef enum class HTTP_CHANMODE : uint8_t {
+    BODY            = 0,
+    COLLECT_HEADERS = 1,
+    GET_HEADERS     = 2,
+    SET_HEADERS     = 3,
+    SET_POST_DATA   = 4,
+} netProtoHTTPChannelMode_t;
 
 typedef enum class HTTP_METHOD {
     GET      = 4,
@@ -68,6 +68,11 @@ public:
      * @return new absolute offset, or -1 on error.
      */
     off_t seek(off_t offset, int whence) override;
+
+    /**
+     * @brief HTTP keeps '?' and '#' as the query and fragment.
+     */
+    std::string file_path(PeoplesUrlParser *url) override { return url->path; }
 
 protected:
     /**
@@ -252,6 +257,11 @@ private:
     std::string postData;
 
     /**
+     * A PUT body written in DATA mode is complete only at close, so STATUS must not send it.
+     */
+    bool _putBodyInDataMode = false;
+
+    /**
      * WebDAV handler
      */
     WebDAV webDAV;
@@ -316,7 +326,7 @@ private:
     fujiError_t write_file_handle_send_post_data(uint8_t *buf, unsigned short len);
 
     /**
-     * @brief data mode - write requested headers to pass into PUT
+     * @brief data mode - add to the body of a PUT
      * @param buf The source buffer
      * @param len The source buffer length
      * @return FUJI_ERROR::NONE on success, FUJI_ERROR::UNSPECIFIED on error

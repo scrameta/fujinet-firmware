@@ -6,12 +6,12 @@
 #include <cstdint>
 #include <cassert>
 
-#include "network.h"
+#include "lynxNetwork.h"
 #include "disk.h"
 #include "netstream.h"
 
 #include "fujiHost.h"
-#include "fujiDisk.h"
+#include "FujiMediaConfig.h"
 #include "fujiDevice.h"
 
 
@@ -24,13 +24,16 @@ private:
 protected:
     size_t set_additional_direntry_details(fsdir_entry_t *f, uint8_t *dest,
                                            uint8_t maxlen) override;
+    // lynxDisk serves any file, so every entry lists as one it can mount.
+    mediatype_t directoryMediaType(const char * /*filename*/) override {
+        return MEDIATYPE_ROM;
+    }
 
-    void comlynx_new_disk();               // 0xE7
-    void fujicmd_random_number();          // 0xD3
-    void fujicmd_get_time();               // 0xD2
+    void fujicmd_get_time();                             // 0xD2
+    void fujicmd_new_disk() override;
     void fujicmd_enable_netstream(int port, size_t host_payload_len);
 
-    void comlynx_process() override;
+    void comlynx_process(const FujiLynxPacket &packet) override;
 
     void shutdown() override;
 

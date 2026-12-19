@@ -59,8 +59,7 @@ void fujiHost::set_type(fujiHostType type)
     _type = type;
 }
 
-/* Sets the hostname. TODO: If we're initialized and this is a different name
- from what we had, unmount the previous host
+/* Sets the hostname; a different name drops the previous host's filesystem
  */
 void fujiHost::set_hostname(const char *hostname)
 {
@@ -130,7 +129,7 @@ success_is_true fujiHost::dir_seek(uint16_t pos)
     if (_fs == nullptr)
         RETURN_ERROR_AS_FALSE();
 
-    bool result = false;
+    success_is_true result(false);
     switch (_type)
     {
     case HOSTTYPE_LOCAL:
@@ -163,7 +162,7 @@ success_is_true fujiHost::dir_open(const char *path, const char *pattern, uint16
 
     Debug_printf("::dir_open actual path = \"%s\"\n", realpath);
 
-    int result = false;
+    success_is_true result(false);
     switch (_type)
     {
     case HOSTTYPE_LOCAL:
@@ -211,21 +210,23 @@ bool fujiHost::file_exists(const char *path)
     if (_type == HOSTTYPE_UNINITIALIZED || _fs == nullptr)
         return false;
 
-    // Add our prefix before opening
+    // Add our prefix
     char realpath[MAX_PATHLEN];
     if( false == util_concat_paths(realpath, _prefix, path, sizeof(realpath)) )
         return false;
 
-    Debug_printf("::file_exists actual path = \"%s\"\n", realpath);
+    bool found = _fs->exists(realpath);
+    Debug_printf("::file_exists actual path = \"%s\" -> %s\n", realpath,
+                 found ? "found" : "not found");
 
-    return _fs->exists(realpath);
+    return found;
 }
 
-long fujiHost::file_size(fnFile *filehandle)
+file_size_t fujiHost::file_size(fnFile *filehandle)
 {
     Debug_print("::get_filesize\n");
     if (_type == HOSTTYPE_UNINITIALIZED || _fs == nullptr)
-        return -1;
+        return file_size_t(-1);
     return _fs->FileSystem::filesize(filehandle);
 }
 
@@ -245,26 +246,24 @@ fnFile * fujiHost::fnfile_open(const char *path, char *fullpath, int fullpathlen
     if( false == util_concat_paths(realpath, _prefix, path, realpathlen) )
         return nullptr;
 
-    // If we're given a destination buffer, copy th full path there
+    // If we're given a destination buffer, copy the full path there
     if( fullpath != nullptr )
     {
         if(strlcpy(fullpath, realpath, fullpathlen) != strlen(realpath))
             return nullptr;
     }
-    Debug_printf("fujiHost #%d:%s opening file path \"%s\"\n", slotid, _hostname, fullpath);
+    Debug_printf("fujiHost #%d:%s opening file path \"%s\"\n", slotid, _hostname, realpath);
 
-    return _fs->fnfile_open(fullpath, mode);
+    return _fs->fnfile_open(realpath, mode);
 }
 
-/* Remove a file from the host
- * Returns true on error, false on success
-*/
+/* Remove a file from the host */
 error_is_true fujiHost::file_remove(char *fullpath)
 {
     if (_type == HOSTTYPE_UNINITIALIZED || _fs == nullptr)
         RETURN_ERROR_AS_TRUE();
 
-    RETURN_ERROR_IF(_fs->remove(fullpath));
+    RETURN_ERROR_IF(_fs->remove(fullpath).is_error());
 }
 
 /* Returns pointer to current hostname and, if provided, fills buffer with that string
@@ -293,7 +292,7 @@ const char *fujiHost::get_basepath()
     return _fs->basepath();
 }
 
-/* Returns pointer to current hostname and, if provided, fills buffer with that string
+/* Returns pointer to current prefix and, if provided, fills buffer with that string
 */
 const char *fujiHost::get_prefix(char *buffer, size_t buffersize)
 {
@@ -303,7 +302,7 @@ const char *fujiHost::get_prefix(char *buffer, size_t buffersize)
     return _prefix;
 }
 
-/* Returns pointer to current hostname
+/* Returns pointer to current prefix
 */
 const char *fujiHost::get_prefix()
 {
@@ -379,7 +378,7 @@ int fujiHost::mount_tnfs()
     else
     {
         Debug_printf("Starting FileSystemTNFS(\"%s\")\n", _hostname);
-        if (((FileSystemTNFS *)_fs)->start(_hostname))
+        if (((FileSystemTNFS *)_fs)->start(_hostname).is_success())
         {
             return 0;
         }
@@ -425,7 +424,7 @@ int fujiHost::mount_smb()
         url[1] = 'm';
         url[2] = 'b';
 
-        if (((FileSystemSMB *)_fs)->start(url))
+        if (((FileSystemSMB *)_fs)->start(url).is_success())
         {
             return 0;
         }
@@ -471,7 +470,7 @@ int fujiHost::mount_nfs()
         url[1] = 'f';
         url[2] = 's';
 
-        if (((FileSystemNFS *)_fs)->start(url))
+        if (((FileSystemNFS *)_fs)->start(url).is_success())
         {
             return 0;
         }
@@ -511,7 +510,7 @@ int fujiHost::mount_ftp()
     {
         Debug_printf("Starting FileSystemFTP(\"%s\")\n", _hostname);
 
-        if (((FileSystemFTP *)_fs)->start(_hostname))
+        if (((FileSystemFTP *)_fs)->start(_hostname).is_success())
         {
             return 0;
         }
@@ -551,7 +550,7 @@ int fujiHost::mount_http()
     {
         Debug_printf("Starting FileSystemHTTP(\"%s\")\n", _hostname);
 
-        if (((FileSystemHTTP *)_fs)->start(_hostname))
+        if (((FileSystemHTTP *)_fs)->start(_hostname).is_success())
         {
             return 0;
         }
@@ -573,10 +572,10 @@ int fujiHost::unmount_fs()
     return 0;
 }
 
-/* Returns true if successful
-*  We expect a valid devicename, currently:
+/* We expect a valid devicename, currently:
 *  "SD" = local
 *  "smb://" = SMB share
+*  "nfs://" = NFS export
 *  "ftp://" = FTP server
 *  "http://" or "https://" = Web server with file/dir-like access
 *  anything else = TNFS
@@ -610,8 +609,6 @@ success_is_true fujiHost::mount()
     RETURN_SUCCESS_IF(0 == mount_tnfs());
 }
 
-/* Returns true if successful
-*/
 success_is_true fujiHost::unmount_success()
 {
     Debug_printf("::unmount {%d} \"%s\"\n", slotid+1, _hostname);

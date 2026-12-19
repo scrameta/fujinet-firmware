@@ -2,8 +2,6 @@
 #include "base64.h"
 #include "debug.h"
 
-#ifdef FUJI_BASE64_MIXIN_ENABLED
-
 void Base64Mixin::encode_input(const FUJI_COMMAND_PACKET &packet)
 {
     uint16_t len = packet.param(0);
@@ -20,7 +18,12 @@ void Base64Mixin::encode_input(const FUJI_COMMAND_PACKET &packet)
     }
 
     std::string p(len, 0);
-    SYSTEM_BUS.transaction_get(p.data(), len);
+    if (SYSTEM_BUS.transaction_get(p.data(), len).is_error())
+    {
+        SYSTEM_BUS.transaction_error();
+        return;
+    }
+
     base64.base64_buffer += p;
     SYSTEM_BUS.transaction_success();
 }
@@ -90,7 +93,6 @@ void Base64Mixin::encode_output(const FUJI_COMMAND_PACKET &packet)
     result = SYSTEM_BUS.unicodeTextToNative(result);
     SYSTEM_BUS.transaction_send(result);
     base64.base64_buffer.erase(0, len);
-    base64.base64_buffer.shrink_to_fit();
 }
 
 void Base64Mixin::decode_input(const FUJI_COMMAND_PACKET &packet)
@@ -109,7 +111,12 @@ void Base64Mixin::decode_input(const FUJI_COMMAND_PACKET &packet)
     }
 
     std::string p(len, 0);
-    SYSTEM_BUS.transaction_get(p.data(), p.size());
+    if (SYSTEM_BUS.transaction_get(p.data(), p.size()).is_error())
+    {
+        SYSTEM_BUS.transaction_error();
+        return;
+    }
+
     p = SYSTEM_BUS.nativeTextToUnicode(p);
     base64.base64_buffer += p;
     SYSTEM_BUS.transaction_success();
@@ -177,8 +184,5 @@ void Base64Mixin::decode_output(const FUJI_COMMAND_PACKET &packet)
     std::vector<unsigned char> p(len);
     memcpy(p.data(), base64.base64_buffer.data(), len);
     base64.base64_buffer.erase(0, len);
-    base64.base64_buffer.shrink_to_fit();
     SYSTEM_BUS.transaction_send(p.data(), len, false);
 }
-
-#endif // FUJI_BASE64_MIXIN_ENABLED

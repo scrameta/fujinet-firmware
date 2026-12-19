@@ -19,9 +19,6 @@ s100spiFuji *theFuji = &platformFuji;        // global fuji device object
 s100spiNetwork *theNetwork; // global network device object (temporary)
 s100spiPrinter *thePrinter; // global printer
 
-// sioDisk sioDiskDevs[MAX_HOSTS];
-// sioNetwork sioNetDevs[MAX_NETWORK_DEVICES];
-
 bool _validate_host_slot(uint8_t slot, const char *dmsg = nullptr);
 bool _validate_device_slot(uint8_t slot, const char *dmsg = nullptr);
 
@@ -117,7 +114,7 @@ void s100spiFuji::s100spi_net_scan_result()
 
     s100spi_recv(); // get CK
 
-    // Response to FUJICMD_GET_SCAN_RESULT
+    // Response to CMD::FUJI_GET_SCAN_RESULT
     struct
     {
         char ssid[MAX_SSID_LEN];
@@ -146,7 +143,7 @@ void s100spiFuji::s100spi_net_get_ssid()
 
     s100spi_recv(); // get CK
 
-    // Response to FUJICMD_GET_SSID
+    // Response to CMD::FUJI_GET_SSID
     struct
     {
         char ssid[MAX_SSID_LEN];
@@ -156,7 +153,7 @@ void s100spiFuji::s100spi_net_get_ssid()
     memset(&cfg, 0, sizeof(cfg));
 
     /*
-     We memcpy instead of strcpy because technically the SSID and phasephras aren't strings and aren't null terminated,
+     We memcpy instead of strcpy because technically the SSID and passphrase aren't strings and aren't null terminated,
      they're arrays of bytes officially and can contain any byte value - including a zero - at any point in the array.
      However, we're not consistent about how we treat this in the different parts of the code.
     */
@@ -185,7 +182,7 @@ void s100spiFuji::s100spi_net_set_ssid(uint16_t s)
 
         s--;
 
-        // Data for FUJICMD_SET_SSID
+        // Data for CMD::FUJI_SET_SSID
         struct
         {
             char ssid[MAX_SSID_LEN];
@@ -201,15 +198,10 @@ void s100spiFuji::s100spi_net_set_ssid(uint16_t s)
 
         bool save = true;
 
-        // URL Decode SSID/PASSWORD to handle special chars
-        //mstr::urlDecode(cfg.ssid, sizeof(cfg.ssid));
-        //mstr::urlDecode(cfg.password, sizeof(cfg.password));
-
         Debug_printf("Connecting to net: %s password: %s\n", cfg.ssid, cfg.password);
 
         fnWiFi.connect(cfg.ssid, cfg.password);
         setSSIDStarted = true;
-        // Only save these if we're asked to, otherwise assume it was a test for connectivity
         if (save)
         {
             Config.store_wifi_ssid(cfg.ssid, sizeof(cfg.ssid));
@@ -281,8 +273,8 @@ void s100spiFuji::s100spi_disk_image_mount()
     // We've gotten this far, so make sure our bootable CONFIG disk is disabled
     boot_config = false;
 
-    // We need the file size for loading XEX files and for CASSETTE, so get that too
-    disk.disk_size = host.file_size(disk.fileh);
+    if (host.file_size(disk.fileh).to(&disk.disk_size).is_error())
+        disk.disk_size = 0;
 
     // And now mount it
     disk.disk_type = disk.disk_dev.mount(disk.fileh, disk.filename, disk.disk_size);
@@ -298,7 +290,7 @@ void s100spiFuji::s100spi_set_boot_config()
     s100spi_response_ack();
 }
 
-// Do SIO copy
+// Copy a file between hosts
 void s100spiFuji::s100spi_copy_file()
 {
 }
@@ -316,21 +308,10 @@ char *_generate_appkey_filename(appkey *info)
     return filenamebuf;
 }
 
-/*
- Opens an "app key".  This just sets the needed app key parameters (creator, app, key, mode)
- for the subsequent expected read/write command. We could've added this information as part
- of the payload in a WRITE_APPKEY command, but there was no way to do this for READ_APPKEY.
- Requiring a separate OPEN command makes both the read and write commands behave similarly
- and leaves the possibity for a more robust/general file read/write function later.
-*/
 void s100spiFuji::s100spi_open_app_key()
 {
 }
 
-/*
-  The app key close operation is a placeholder in case we want to provide more robust file
-  read/write operations. Currently, the file is closed immediately after the read or write operation.
-*/
 void s100spiFuji::s100spi_close_app_key()
 {
 }
@@ -369,7 +350,7 @@ void s100spiFuji::s100spi_disk_image_umount()
 
 // Disk Image Rotate
 /*
-  We rotate disks my changing their disk device ID's. That prevents
+  We rotate disks by changing their disk device IDs. That prevents
   us from having to unmount and re-mount devices.
 */
 void s100spiFuji::image_rotate()
@@ -489,8 +470,7 @@ void s100spiFuji::s100spi_read_directory_entry()
             int bufsize = sizeof(dirpath);
             char *filenamedest = dirpath;
 
-            // If 0x80 is set on AUX2, send back additional information
-            if (addtl & 0x80)
+            if (addtl & FUJI_DIR_FLAG_ADDITIONAL_DATA)
             {
                 _set_additional_direntry_details(f, (uint8_t *)dirpath, maxlen);
                 // Adjust remaining size of buffer and file path destination
@@ -503,7 +483,6 @@ void s100spiFuji::s100spi_read_directory_entry()
             }
 
             int filelen;
-            // int filelen = strlcpy(filenamedest, f->filename, bufsize);
             if (maxlen < 128)
             {
                 filelen = util_ellipsize(f->filename, filenamedest, bufsize - 1);
@@ -579,7 +558,7 @@ void s100spiFuji::s100spi_set_directory_position()
 {
     Debug_println("Fuji cmd: SET DIRECTORY POSITION");
 
-    // DAUX1 and DAUX2 hold the position to seek to in low/high order
+    // Position arrives as two bytes, low byte first
     uint16_t pos = 0;
 
     s100spi_recv_buffer((uint8_t *)&pos, sizeof(uint16_t));
@@ -620,7 +599,7 @@ void s100spiFuji::s100spi_get_adapter_config()
 
     s100spi_response_ack();
 
-    // Response to FUJICMD_GET_ADAPTERCONFIG
+    // Response to CMD::FUJI_GET_ADAPTERCONFIG
     AdapterConfig cfg;
 
     memset(&cfg, 0, sizeof(cfg));
@@ -957,7 +936,7 @@ void s100spiFuji::s100spi_disable_device()
     s100Bus.disableDevice(d);
 }
 
-// Initializes base settings and adds our devices to the SIO bus
+// Initializes base settings and adds our devices to the S100 bus
 void s100spiFuji::setup(systemBus *siobus)
 {
     // set up Fuji device
@@ -965,10 +944,8 @@ void s100spiFuji::setup(systemBus *siobus)
 
     _populate_slots_from_config();
 
-    // Disable booting from CONFIG if our settings say to turn it off
     boot_config = false;
 
-    // Disable status_wait if our settings say to turn it off
     status_wait_enabled = false;
 
     _s100spi_bus->addDevice(&_fnDisks[0].disk_dev, s100spi_DEVICEID_DISK);
@@ -982,13 +959,6 @@ void s100spiFuji::setup(systemBus *siobus)
     theNetwork = new s100spiNetwork();
     _s100spi_bus->addDevice(theNetwork, 0x09); // temporary.
     _s100spi_bus->addDevice(theFuji, 0x0F);   // Fuji becomes the gateway device.
-
-    // Add our devices to the s100spi bus
-    // for (int i = 0; i < 4; i++)
-    //    _s100spi_bus->addDevice(&_fnDisks[i].disk_dev, s100spi_DEVICEID_DISK + i);
-
-    // for (int i = 0; i < MAX_NETWORK_DEVICES; i++)
-    //     _s100spi_bus->addDevice(&sioNetDevs[i], s100spi_DEVICEID_FN_NETWORK + i);
 }
 
 // Mount all
@@ -1027,8 +997,8 @@ void s100spiFuji::mount_all()
             // We've gotten this far, so make sure our bootable CONFIG disk is disabled
             boot_config = false;
 
-            // We need the file size for loading XEX files and for CASSETTE, so get that too
-            disk.disk_size = host.file_size(disk.fileh);
+            if (host.file_size(disk.fileh).to(&disk.disk_size).is_error())
+                disk.disk_size = 0;
 
             // And now mount it
             disk.disk_type = disk.disk_dev.mount(disk.fileh, disk.filename, disk.disk_size);
@@ -1054,79 +1024,79 @@ void s100spiFuji::s100spi_control_send()
 
     switch (c)
     {
-    case FUJICMD_RESET:
+    case CMD::FUJI_RESET:
         s100spi_reset_fujinet();
         break;
-    case FUJICMD_GET_SSID:
+    case CMD::FUJI_GET_SSID:
         s100spi_net_get_ssid();
         break;
-    case FUJICMD_SCAN_NETWORKS:
+    case CMD::FUJI_SCAN_NETWORKS:
         s100spi_net_scan_networks();
         break;
-    case FUJICMD_GET_SCAN_RESULT:
+    case CMD::FUJI_GET_SCAN_RESULT:
         s100spi_net_scan_result();
         break;
-    case FUJICMD_SET_SSID:
+    case CMD::FUJI_SET_SSID:
         s100spi_net_set_ssid(s);
         break;
-    case FUJICMD_GET_WIFISTATUS:
+    case CMD::FUJI_GET_WIFISTATUS:
         s100spi_net_get_wifi_status();
         break;
-    case FUJICMD_MOUNT_HOST:
+    case CMD::FUJI_MOUNT_HOST:
         s100spi_mount_host();
         break;
-    case FUJICMD_MOUNT_IMAGE:
+    case CMD::FUJI_MOUNT_IMAGE:
         s100spi_disk_image_mount();
         break;
-    case FUJICMD_OPEN_DIRECTORY:
+    case CMD::FUJI_OPEN_DIRECTORY:
         s100spi_open_directory(s);
         break;
-    case FUJICMD_READ_DIR_ENTRY:
+    case CMD::FUJI_READ_DIR_ENTRY:
         s100spi_read_directory_entry();
         break;
-    case FUJICMD_CLOSE_DIRECTORY:
+    case CMD::FUJI_CLOSE_DIRECTORY:
         s100spi_close_directory();
         break;
-    case FUJICMD_READ_HOST_SLOTS:
+    case CMD::FUJI_READ_HOST_SLOTS:
         s100spi_read_host_slots();
         break;
-    case FUJICMD_WRITE_HOST_SLOTS:
+    case CMD::FUJI_WRITE_HOST_SLOTS:
         s100spi_write_host_slots();
         break;
-    case FUJICMD_READ_DEVICE_SLOTS:
+    case CMD::FUJI_READ_DEVICE_SLOTS:
         s100spi_read_device_slots();
         break;
-    case FUJICMD_WRITE_DEVICE_SLOTS:
+    case CMD::FUJI_WRITE_DEVICE_SLOTS:
         s100spi_write_device_slots();
         break;
-    case FUJICMD_UNMOUNT_IMAGE:
+    case CMD::FUJI_UNMOUNT_IMAGE:
         s100spi_disk_image_umount();
         break;
-    case FUJICMD_GET_ADAPTERCONFIG:
+    case CMD::FUJI_GET_ADAPTERCONFIG:
         s100spi_get_adapter_config();
         break;
-    case FUJICMD_NEW_DISK:
+    case CMD::FUJI_NEW_DISK:
         s100spi_new_disk();
         break;
-    case FUJICMD_GET_DIRECTORY_POSITION:
+    case CMD::FUJI_GET_DIRECTORY_POSITION:
         s100spi_get_directory_position();
         break;
-    case FUJICMD_SET_DIRECTORY_POSITION:
+    case CMD::FUJI_SET_DIRECTORY_POSITION:
         s100spi_set_directory_position();
         break;
-    case FUJICMD_SET_DEVICE_FULLPATH:
+    case CMD::FUJI_SET_DEVICE_FULLPATH:
         s100spi_set_device_filename(s);
         break;
-    case FUJICMD_GET_DEVICE_FULLPATH:
+    case CMD::FUJI_GET_DEVICE_FULLPATH:
         s100spi_get_device_filename();
         break;
-    case FUJICMD_CONFIG_BOOT:
+    case CMD::FUJI_CONFIG_BOOT:
         s100spi_set_boot_config();
         break;
-    case FUJICMD_ENABLE_DEVICE:
+    case CMD::FUJI_ENABLE_DEVICE:
         s100spi_enable_device();
         break;
-    case FUJICMD_DISABLE_DEVICE:
+    case CMD::FUJI_DISABLE_DEVICE:
         s100spi_disable_device();
         break;
     }
@@ -1157,4 +1127,4 @@ std::string s100spiFuji::get_host_prefix(int host_slot)
     return _fnHosts[host_slot].get_prefix();
 }
 
-#endif /* NEW_TARGET */
+#endif /* BUILD_S100 */

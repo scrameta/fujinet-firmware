@@ -1,10 +1,15 @@
 #ifdef BUILD_MAC
-#ifndef FLOPPY_H
-#define FLOPPY_H
+#ifndef MAC_FLOPPY_H
+#define MAC_FLOPPY_H
 
-#include "bus.h"
-#include "../media/media.h"
-/* 
+#include "MacDiskDrive.h"
+#include "MediaFormats.h"
+#include "disk/DiskCopy42Media.h"
+#include "disk/Disk35Xlate.h"
+#include "disk/MOOFMedia.h"
+#include "../../media/mac/StuffItAdapter.h"
+
+/*
 // drive state bits
 #define STAT_DIRTN   0b0000
 #define STAT_STEP    0b0001
@@ -12,7 +17,7 @@
 #define STAT_EJECT   0b0011
 #define STAT_DATAHD0 0b0100
         not assigned 0b0101
-#define STAT_SS      0b0110 
+#define STAT_SS      0b0110
 #define STAT_DRVIN   0b0111
 #define STAT_CSTIN   0b1000
 #define STAT_WRTPRT  0b1001
@@ -24,58 +29,66 @@
 #define STAT_REVISED 0b1111
  */
 
-
-class macFloppy : public macDevice
+// The 800K GCR floppy drive
+class macFloppy : public MacDiskDrive
 {
-
 protected:
-    MediaType *_disk = nullptr;
+  bool enabled = false;
+  int track_pos = 0;
+  int old_pos = 0;
+  int head_dir = 1;
 
-    // unused because not a smartport device
-    // void send_status_reply_packet() override {};
-    // void send_extended_status_reply_packet() override {};
-    // void send_status_dib_reply_packet() override {};
-    // void send_extended_status_dib_reply_packet() override {};
-    // void process(iwm_decoded_cmd_t cmd) override {};
-    // void iwm_readblock(iwm_decoded_cmd_t cmd) override {};
-    // void iwm_writeblock(iwm_decoded_cmd_t cmd) override {};
+  // write capture from the Pico: raw IWM write bits, one frame per write
+  uint8_t *_wcap = nullptr;
+  size_t _wcap_len = 0;
+  int _wcap_side = 0;
+  bool _wcap_active = false;
+  bool _wcap_overflow = false;
+  void reload_track_buffers();
+  void insert_floppy();
 
-    char disk_num;
-    bool enabled;
-    int track_pos;
-    int old_pos;
-    int head_dir;
+  // The Pico was told a disk is in ('s'/'d'), so unmount() may send 'r'
+  bool _disk_inserted = false;
 
-    uint32_t _disk_size_in_blocks;
-
-    void dcd_status(uint8_t* buffer);
+  FluxMedia &flux() const { return static_cast<FluxMedia &>(*_media); }
+  // The mounted block image's translator, or nullptr for a flux image
+  Disk35Translator *translator() const
+  {
+    return dynamic_cast<Disk35Translator *>(_media.get());
+  }
 
 public:
-    bool readonly;
-    
-    macFloppy() {};
-    ~macFloppy() {};
+  // A bare volume is anything with its names, so it comes last
+  using BlockFormats = MediaFormats<MEDIATYPE_UNKNOWN,
+                                    MediaFormat<DiskCopy42Media, MEDIATYPE_DC42>,
+                                    MediaFormat<StuffItAdapter, MEDIATYPE_SIT>,
+                                    MediaFormat<HD20Media, MEDIATYPE_DSK>>;
+  using Formats = MediaFormats<MEDIATYPE_UNKNOWN,
+                               MediaFormat<MOOFMedia, MEDIATYPE_MOOF>,
+                               MediaFormat<Disk35Xlate<BlockFormats>, MEDIATYPE_DSK>>;
 
-    // void init();
-    //mediatype_t mount(FILE *f, const char *filename, mediatype_t disk_type = MEDIATYPE_UNKNOWN);
-    mediatype_t mount(FILE *f, const char *filename, uint32_t disksize , mediatype_t disk_type = MEDIATYPE_UNKNOWN);// { return mount(f, filename, disk_type); };
-    void unmount();
-    bool write_blank(FILE *f, uint16_t sectorSize, uint16_t numSectors) { return false; };
-    int get_track_pos() { return track_pos; };
-    // bool phases_valid(uint8_t phases);
-    void set_dir(int d) { head_dir = d; }
-    int step();
-    void change_track(int side);
-    void update_track_buffers();
-    void set_disk_number(char c) { disk_num = c; _devnum = c; }
-    char get_disk_number() { return disk_num; };
-    mediatype_t disktype() { return _disk == nullptr ? MEDIATYPE_UNKNOWN : _disk->_mediatype; };
+  macFloppy() {};
+  ~macFloppy() {};
 
-    void shutdown() override {};
-    void process(mac_cmd_t cmd) override;
+  error_is_true mount(fnFile *fileh, const char *filename, uint32_t disksize,
+                      disk_access_flags_t access_mode, fujiHost *host = nullptr) override;
+  void unmount() override;
+  uint32_t sizeInBlocks() const override;
+  bool isSectorImage() const override { return translator() != nullptr; }
+  int get_track_pos() { return track_pos; };
+  void set_dir(int d) { head_dir = d; }
+  int step();
+  void change_track(int side);
+  void update_track_buffers();
+  void write_capture_data(const uint8_t *p, size_t n);
+  void write_capture_end();
+
+  volatile bool actSpinning = false;
+
+  void shutdown() override {};
 };
 
-#endif // guard
+#endif // MAC_FLOPPY_H
 #endif // BUILD_MAC
 
 #if 0
@@ -89,7 +102,7 @@ class iwmDisk2 : public iwmDevice
 {
 
 protected:
-    MediaType *_disk = nullptr;
+    MediaType *_media = nullptr;
 
     // unused because not a smartport device
     void send_status_reply_packet() override{};
@@ -120,7 +133,7 @@ public:
 
     // void set_disk_number(char c) { disk_num = c; }
     // char get_disk_number() { return disk_num; };
-    mediatype_t disktype() { return _disk == nullptr ? MEDIATYPE_UNKNOWN : _disk->_mediatype; };
+    mediatype_t disktype() { return _media == nullptr ? MEDIATYPE_UNKNOWN : _media->_mediatype; };
 
     ~iwmDisk2();
 };

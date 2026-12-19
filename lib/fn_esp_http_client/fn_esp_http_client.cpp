@@ -45,6 +45,7 @@ their original behavior.
 #include "errno.h"
 
 #include "fn_esp_http_client.h"
+#include "httpUserAgent.h"
 #include "fn_http_header.h"
 #include "fn_http_utils.h"
 #include "fn_http_auth.h"
@@ -69,7 +70,6 @@ static esp_err_t _clear_connection_info(esp_http_client_handle_t client);
 #define ASYNC_TRANS_CONNECTING 0
 #define ASYNC_TRANS_CONNECT_PASS 1
 
-static const char *DEFAULT_HTTP_USER_AGENT = "ESP32 HTTP Client/1.0";
 static const char *DEFAULT_HTTP_PROTOCOL = "HTTP/1.1";
 static const char *DEFAULT_HTTP_PATH = "/";
 static int DEFAULT_MAX_REDIRECT = 10;
@@ -179,7 +179,9 @@ static int http_on_headers_complete(http_parser *parser)
     client->response->data_process = 0;
     ESP_LOGD(TAG, "http_on_headers_complete, status=%d, offset=%d, nread=%d", parser->status_code, client->response->data_offset, (int)parser->nread);
     client->state = HTTP_STATE_RES_COMPLETE_HEADER;
-    return 0;
+    // Complete no-body responses without changing representation metadata.
+    return (client->connection_info.method == HTTP_METHOD_HEAD && parser->status_code >= 200)
+        || parser->status_code == 204 || parser->status_code == 304 ? 1 : 0;
 }
 
 static int http_on_body(http_parser *parser, const char *at, size_t length)
@@ -217,7 +219,7 @@ static int http_on_chunk_header(http_parser *parser)
     esp_http_client_handle_t client = (esp_http_client_handle_t)parser->data;
     client->response->chunk_length = parser->content_length;
     client->response->total_chunk_length += parser->content_length;
-    ESP_LOGD(TAG, "http_on_chunk_header, chunk_length: %d, total_chunk_length: %d", 
+    ESP_LOGD(TAG, "http_on_chunk_header, chunk_length: %d, total_chunk_length: %d",
         client->response->chunk_length, client->response->total_chunk_length);
     return 0;
 }
@@ -422,7 +424,7 @@ static esp_err_t esp_http_client_prepare(esp_http_client_handle_t client)
             ESP_LOGD(TAG, "esp_http_client_prepare BASIC");
             auth_response = http_auth_basic(client->connection_info.username, client->connection_info.password);
         } else if (client->connection_info.auth_type == HTTP_AUTH_TYPE_DIGEST && client->auth_data) {
-            ESP_LOGD(TAG, "esp_http_client_prepare DIGEST");            
+            ESP_LOGD(TAG, "esp_http_client_prepare DIGEST");
             client->auth_data->uri = client->connection_info.path;
             client->auth_data->cnonce = ((uint64_t)esp_random() << 32) + esp_random();
             auth_response = http_auth_digest(client->connection_info.username, client->connection_info.password, client->auth_data);
@@ -504,7 +506,7 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *co
         esp_transport_ssl_skip_common_name_check(ssl);
         ESP_LOGD(TAG, "esp_transport_ssl_skip_common_name_check() skipped");
     }
-    
+
 #endif
 
     if (_set_config(client, config) != ESP_OK) {
@@ -523,7 +525,7 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *co
 
     if (config->host != NULL && config->path != NULL) {
         _success = (
-            (esp_http_client_set_header(client, "User-Agent", DEFAULT_HTTP_USER_AGENT) == ESP_OK) &&
+            (esp_http_client_set_header(client, "User-Agent", http_user_agent()) == ESP_OK) &&
             (esp_http_client_set_header(client, "Host", client->connection_info.host) == ESP_OK)
         );
 
@@ -534,7 +536,7 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *co
     } else if (config->url != NULL) {
         _success = (
                     (esp_http_client_set_url(client, config->url) == ESP_OK) &&
-                    (esp_http_client_set_header(client, "User-Agent", DEFAULT_HTTP_USER_AGENT) == ESP_OK) &&
+                    (esp_http_client_set_header(client, "User-Agent", http_user_agent()) == ESP_OK) &&
                     (esp_http_client_set_header(client, "Host", client->connection_info.host) == ESP_OK)
                 );
 
@@ -707,7 +709,7 @@ esp_err_t esp_http_client_set_url(esp_http_client_handle_t client, const char *u
         } else {
             return ESP_ERR_NO_MEM;
         }
-    } 
+    }
 
     //Reset path and query if there are no information
     if (purl.field_data[UF_PATH].len) {
@@ -740,7 +742,9 @@ static int esp_http_client_get_data(esp_http_client_handle_t client)
         return ESP_FAIL;
     }
 
-    if (client->connection_info.method == HTTP_METHOD_HEAD) {
+    // Local edit: a 204 or 304 has no body either, whatever Content-Length says
+    if (client->connection_info.method == HTTP_METHOD_HEAD
+        || client->response->status_code == 204 || client->response->status_code == 304) {
         return 0;
     }
 
@@ -757,6 +761,10 @@ static int esp_http_client_get_data(esp_http_client_handle_t client)
 
 int esp_http_client_read(esp_http_client_handle_t client, char *buffer, int len)
 {
+    if ((client->connection_info.method == HTTP_METHOD_HEAD && client->response->status_code >= 200)
+        || client->response->status_code == 204 || client->response->status_code == 304) {
+        return 0;
+    }
     esp_http_buffer_t *res_buffer = client->response->buffer;
 
     int rlen = ESP_FAIL, ridx = 0;
@@ -982,6 +990,62 @@ static esp_err_t esp_http_client_connect(esp_http_client_handle_t client)
     return ESP_OK;
 }
 
+/* Ceiling on the request buffer. OAuth bearer tokens are the reason this is not
+ * 512: a Microsoft Graph token runs 1.2-2.5 KB and can approach 4 KB with many
+ * claims. Past the ceiling we refuse the request instead of emitting a header
+ * block with no terminator. */
+#define MAX_HTTP_BUF_SIZE_TX (8 * 1024)
+/* Room for the Content-Length item http_client_prepare_first_line() appends
+ * after this runs: "Content-Length: " + digits + CRLF. */
+#define HTTP_CONTENT_LENGTH_ITEM_MAX (32)
+
+/* The header serializer never splits a single item, and silently drops the blank
+ * line ending the header block if one will not fit - the body then lands in what
+ * the server still reads as headers. Size the buffer to the longest item so that
+ * cannot happen. Grow only, never shrink: buffer_size_tx and the buffer itself
+ * live for the client's lifetime, so a grown buffer survives redirects, auth
+ * retries and keep-alive reuse. */
+static esp_err_t http_client_fit_tx_buffer(esp_http_client_handle_t client)
+{
+    /* Recomputed on every request because redirects change path and query, and
+     * prepare_first_line may switch the method to POST. */
+    int line_len = strlen(client->connection_info.path)
+                 + (client->connection_info.query ? strlen(client->connection_info.query) + 1 : 0)
+                 + strlen(DEFAULT_HTTP_PROTOCOL)
+                 + 16; /* longest method, the two spaces, CRLF, and slack */
+
+    int item_len = http_header_longest_item_length(client->request->headers);
+    if (item_len < HTTP_CONTENT_LENGTH_ITEM_MAX) {
+        item_len = HTTP_CONTENT_LENGTH_ITEM_MAX;
+    }
+
+    /* http_header_generate_string() reserves 3 bytes, and the caller writes a NUL
+     * at data[wlen], so an item needs item_len + 3 of whatever is left over. */
+    int required = line_len + item_len + 8;
+
+    if (required <= client->buffer_size_tx) {
+        return ESP_OK;
+    }
+
+    if (required > MAX_HTTP_BUF_SIZE_TX) {
+        ESP_LOGE(TAG, "Request headers need a %d byte TX buffer, max is %d; refusing to send a truncated request",
+                 required, MAX_HTTP_BUF_SIZE_TX);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    /* Through a temporary: assigning in place would leak the original on failure
+     * and leave a NULL for esp_http_client_cleanup() to free. */
+    char *buf = (char *)realloc(client->request->buffer->data, required);
+    if (buf == NULL) {
+        ESP_LOGE(TAG, "Failed to grow request TX buffer to %d bytes", required);
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGD(TAG, "Grew request TX buffer %d -> %d", client->buffer_size_tx, required);
+    client->request->buffer->data = buf;
+    client->buffer_size_tx = required;
+    return ESP_OK;
+}
+
 static int http_client_prepare_first_line(esp_http_client_handle_t client, int write_len)
 {
     if (write_len >= 0) {
@@ -1024,6 +1088,12 @@ static esp_err_t esp_http_client_request_send(esp_http_client_handle_t client, i
 {
     int first_line_len = 0;
     if (!client->first_line_prepared) {
+        /* Nothing has been transmitted yet, so the buffer can still be resized. */
+        esp_err_t fit_err = http_client_fit_tx_buffer(client);
+        if (fit_err != ESP_OK) {
+            esp_http_client_close(client);
+            return fit_err;
+        }
         if ((first_line_len = http_client_prepare_first_line(client, write_len)) < 0) {
             return first_line_len;
         }
@@ -1049,10 +1119,20 @@ static esp_err_t esp_http_client_request_send(esp_http_client_handle_t client, i
     }
 
     int wlen = client->buffer_size_tx - first_line_len;
-    while ((client->header_index = http_header_generate_string(client->request->headers, client->header_index, client->request->buffer->data + first_line_len, &wlen))) {
-        if (wlen <= 0) {
-            break;
+    int ret_index;
+    /* Kept out of the loop condition so a 0 ("done") and a -1 ("this one item does
+     * not fit") stay distinguishable - the oversized-first-header case returns an
+     * index of 0 and would otherwise leave the loop without writing anything, not
+     * even the request line. */
+    while ((ret_index = http_header_generate_string(client->request->headers, client->header_index,
+                                                    client->request->buffer->data + first_line_len, &wlen)) != 0) {
+        if (ret_index < 0 || wlen <= 0 || ret_index <= client->header_index) {
+            ESP_LOGE(TAG, "Header at index %d does not fit the %d byte TX buffer; aborting rather than sending a request with no header terminator",
+                     client->header_index, client->buffer_size_tx);
+            esp_http_client_close(client);
+            return ESP_ERR_HTTP_WRITE_DATA;
         }
+        client->header_index = ret_index;
         if (first_line_len) {
             wlen += first_line_len;
             first_line_len = 0;
@@ -1246,7 +1326,7 @@ void esp_http_client_add_auth(esp_http_client_handle_t client)
     if (client->state != HTTP_STATE_RES_COMPLETE_HEADER) {
         return;
     }
-    // OMF Don't retry if auth_type has already been set 
+    // OMF Don't retry if auth_type has already been set
     if (client->connection_info.auth_type != HTTP_AUTH_TYPE_NONE)
         return;
 

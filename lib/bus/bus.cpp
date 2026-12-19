@@ -1,32 +1,24 @@
 #include "bus.h"
 
-// Temporary migration wrappers. Remove after all buses have been
-// converted to inherit from SystemBusBase.
-#ifdef NEED_VDEV_MIGRATION
+#include "../charset/transcoder.h"
 
-void VDevMigrationWrapper::transaction_begin(transState_t expectMoreData)
+void SystemBusBase::setDeviceEnabled(fujiDeviceID_t device_id, bool enabled)
 {
-    SYSTEM_BUS.transaction_accept(expectMoreData);
+    virtualDevice *device = _daisyChain.deviceWithFujiID(device_id);
+    if (device)
+        device->device_active = enabled;
 }
 
-void VDevMigrationWrapper::transaction_complete()
+std::string SystemBusBase::nativeTextToUnicode(const std::string &native)
 {
-    SYSTEM_BUS.transaction_success();
+    if (busCharset() == CHARSET::UTF8)
+        return native;
+    return Transcoder(busCharset(), CHARSET::UTF8).transcode(native);
 }
 
-void VDevMigrationWrapper::transaction_error()
+std::string SystemBusBase::unicodeTextToNative(const std::string &unicode)
 {
-    SYSTEM_BUS.transaction_error();
+    if (busCharset() == CHARSET::UTF8)
+        return unicode;
+    return Transcoder(CHARSET::UTF8, busCharset()).transcode(unicode);
 }
-
-success_is_true VDevMigrationWrapper::transaction_get(void *data, size_t len)
-{
-    return SYSTEM_BUS.transaction_get(data, len);
-}
-
-void VDevMigrationWrapper::transaction_put(const void *data, size_t len, bool is_error)
-{
-    SYSTEM_BUS.transaction_send(data, len, is_error);
-}
-
-#endif

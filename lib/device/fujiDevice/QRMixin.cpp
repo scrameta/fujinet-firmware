@@ -1,7 +1,5 @@
 #include "QRMixin.h"
 
-#ifdef FUJI_QR_MIXIN_ENABLED
-
 #include "httpService.h"
 #include "debug.h"
 
@@ -21,7 +19,12 @@ void QRMixin::qr_input(const FUJI_COMMAND_PACKET &packet)
     }
 
     std::vector<unsigned char> p(len);
-    SYSTEM_BUS.transaction_get(p.data(), len);
+    if (SYSTEM_BUS.transaction_get(p.data(), len).is_error())
+    {
+        SYSTEM_BUS.transaction_error();
+        return;
+    }
+
     qrManager.data += std::string((const char *)p.data(), len);
     SYSTEM_BUS.transaction_success();
 }
@@ -99,7 +102,4 @@ void QRMixin::qr_output(const FUJI_COMMAND_PACKET &packet)
 
     SYSTEM_BUS.transaction_send(qrManager.code.data(), len, false);
     qrManager.code.erase(qrManager.code.begin(), qrManager.code.begin() + len);
-    qrManager.code.shrink_to_fit();
 }
-
-#endif // FUJI_QR_MIXIN_ENABLED

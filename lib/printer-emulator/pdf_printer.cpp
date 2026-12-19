@@ -12,19 +12,28 @@ void pdfPrinter::pdf_header()
     pdf_Y = 0;
     pdf_X = 0;
     pdf_pageCounter = 0;
+    pageObjects.clear();
+    objLocations.clear();
     fprintf(_file, "%%PDF-1.4\n");
     // first object: catalog of pages
     pdf_objCtr = 1;
-    objLocations[pdf_objCtr] = ftell(_file);
+    pdf_mark_object(pdf_objCtr);
     fprintf(_file, "1 0 obj\n<</Type /Catalog /Pages 2 0 R>>\nendobj\n");
     // object 2 0 R is printed by pdf_page_resource() before xref
     // object 3 0 R is printed at pdf_font_resource() before xref
     pdf_objCtr = 3; // set up counter for pdf_add_font()
 }
 
+void pdfPrinter::pdf_mark_object(int object)
+{
+    if (objLocations.size() <= static_cast<size_t>(object))
+        objLocations.resize(object + 1, 0);
+    objLocations[object] = ftell(_file);
+}
+
 void pdfPrinter::pdf_page_resource()
 {
-    objLocations[2] = ftell(_file); // hard code page catalog as object #2
+    pdf_mark_object(2); // hard code page catalog as object #2
     fprintf(_file, "2 0 obj\n<</Type /Pages /Kids [ ");
     for (int i = 0; i < pdf_pageCounter; i++)
     {
@@ -36,7 +45,7 @@ void pdfPrinter::pdf_page_resource()
 void pdfPrinter::pdf_font_resource()
 {
     int fntCtr = 0;
-    objLocations[3] = ftell(_file);
+    pdf_mark_object(3);
     // font catalog
     fprintf(_file, "3 0 obj\n<</Font <<");
     for (int i = 0; i < MAXFONTS; i++)
@@ -87,7 +96,7 @@ void pdfPrinter::pdf_add_fonts() // pdfFont_t *fonts[],
             fgetc(fff); // 'd'
             fp++;
             pdf_objCtr++; // = 6;
-            objLocations[pdf_objCtr] = ftell(_file);
+            pdf_mark_object(pdf_objCtr);
             fprintf(_file, "%d", pdf_objCtr); // 6
             while (fp < fontObjPos[0])
             {
@@ -119,7 +128,7 @@ void pdfPrinter::pdf_add_fonts() // pdfFont_t *fonts[],
             fgetc(fff); // 'd'
             fp++;
             pdf_objCtr++; // = 7;
-            objLocations[pdf_objCtr] = ftell(_file);
+            pdf_mark_object(pdf_objCtr);
             fprintf(_file, "%d", pdf_objCtr); // 7
             while (fp < fontObjPos[3])
             {
@@ -141,7 +150,7 @@ void pdfPrinter::pdf_add_fonts() // pdfFont_t *fonts[],
             fgetc(fff); // 'd'
             fp++;
             pdf_objCtr++; // = 8;
-            objLocations[pdf_objCtr] = ftell(_file);
+            pdf_mark_object(pdf_objCtr);
             fprintf(_file, "%d", pdf_objCtr); // 8
             while (fp < fontObjPos[5])
             {
@@ -153,7 +162,7 @@ void pdfPrinter::pdf_add_fonts() // pdfFont_t *fonts[],
             fgetc(fff); // 'd'
             fp++;
             pdf_objCtr++; // = 9;
-            objLocations[pdf_objCtr] = ftell(_file);
+            pdf_mark_object(pdf_objCtr);
             fprintf(_file, "%d", pdf_objCtr); // 9
             // insert rest of file
             while (fp < fontObjPos[6]) //(fff.available())
@@ -176,20 +185,21 @@ void pdfPrinter::pdf_new_page()
 { // open a new page
     Debug_println("pdf new page");
     pdf_objCtr++;
-    pageObjects[pdf_pageCounter] = pdf_objCtr;
-    objLocations[pdf_objCtr] = ftell(_file);
+    pageObjects.push_back(pdf_objCtr);
+    pdf_mark_object(pdf_objCtr);
     fprintf(_file, "%d 0 obj\n<</Type /Page /Parent 2 0 R /Resources 3 0 R /MediaBox [0 0 %g %g] /Contents [ ", pdf_objCtr, pageWidth, pageHeight);
     pdf_objCtr++; // increment for the contents stream object
     fprintf(_file, "%d 0 R ", pdf_objCtr);
     fprintf(_file, "]>>\nendobj\n");
 
     // open content stream
-    objLocations[pdf_objCtr] = ftell(_file);
+    pdf_mark_object(pdf_objCtr);
     fprintf(_file, "%d 0 obj\n<</Length ", pdf_objCtr);
     idx_stream_length = ftell(_file);
     fprintf(_file, "0000000000 >>\nstream\n");
     idx_stream_start = ftell(_file);
 
+    pdf_dY = 0;
     // open new text object
     pdf_begin_text(pageHeight - topMargin);
 }
@@ -265,12 +275,13 @@ void pdfPrinter::pdf_xref()
     Debug_println("pdf xref");
     size_t xref = ftell(_file);
     pdf_objCtr++;
+    objLocations.resize(pdf_objCtr, 0);
     fprintf(_file, "xref\n");
     fprintf(_file, "0 %d\n", pdf_objCtr);
-    fprintf(_file, "0000000000 65535 f\n");
+    fprintf(_file, "0000000000 65535 f \n");
     for (int i = 1; i < pdf_objCtr; i++)
     {
-        fprintf(_file, "%010u 00000 n\n", (unsigned)objLocations[i]);
+        fprintf(_file, "%010u 00000 n \n", (unsigned)objLocations[i]);
     }
     fprintf(_file, "trailer <</Size %d/Root 1 0 R>>\n", pdf_objCtr);
     fprintf(_file, "startxref\n");
@@ -334,20 +345,9 @@ bool pdfPrinter::process_buffer(uint8_t n, uint8_t aux1, uint8_t aux2)
     // textMode is set inside of pdf_handle_char at first character, so...
     // need to test for textMode inside the loop
 
-#ifndef BUILD_APPLE
-    if (TOPflag)
-        pdf_new_page();
-#endif // BUILD_APPLE
-
     // loop through string
     do
     {
-// 
-#ifdef BUILD_APPLE // move this inside the loop incase the buffer has more than one line (SP packet buffering)
-        if (TOPflag)
-        pdf_new_page();
-#endif // BUILD_APPLE
-
         c = buffer[i++];
 #ifdef BUILD_APPLE
         if (textMode == true)
@@ -359,8 +359,11 @@ bool pdfPrinter::process_buffer(uint8_t n, uint8_t aux1, uint8_t aux2)
 
         // Debug_print(c, HEX);
 
+        // the page checks run for each byte: one buffer can hold more than one line
         if (!textMode || static_cast<bool>(colorMode))
         {
+            if (TOPflag)
+                pdf_new_page();
             pdf_handle_char(c, aux1, aux2);
         }
         else
@@ -369,6 +372,10 @@ bool pdfPrinter::process_buffer(uint8_t n, uint8_t aux1, uint8_t aux2)
             if (c == '\n')
                 continue;
 #endif
+            // open the next page only for a byte that is not skipped
+            if (TOPflag)
+                pdf_new_page();
+
             // Temporarily bypass eol handling if required.
             // The real fix is to split CR/LF handling.
             if (_eol_bypass == false)
@@ -377,12 +384,22 @@ bool pdfPrinter::process_buffer(uint8_t n, uint8_t aux1, uint8_t aux2)
                     pdf_new_line();
 
                 // check for EOL or if at end of line and need automatic CR
-                if (!BOLflag && ((c == _eol) || (pdf_X > (printWidth - charWidth + .072))))
+                if (!BOLflag && ((c == _eol) || (pdf_X > (printWidth - charWidth + .072) && pdf_will_print(c))))
                     pdf_end_line();
 
                 // start a new line if we need to
                 if (BOLflag)
+                {
                     pdf_new_line();
+                    // an automatic CR can open a line below the bottom margin:
+                    // move it to the next page before the character is drawn
+                    if (c != _eol && pdf_Y < bottomMargin)
+                    {
+                        pdf_end_page();
+                        pdf_new_page();
+                        pdf_new_line();
+                    }
+                }
             }
 
             // disposition the current byte
@@ -391,19 +408,11 @@ bool pdfPrinter::process_buffer(uint8_t n, uint8_t aux1, uint8_t aux2)
             // Debug_printf("c: %3d  x: %6.2f  y: %6.2f  ", c, pdf_X, pdf_Y + pdf_dY);
             // Debug_printf("\r\n");
         }
-#ifdef BUILD_APPLE // move this inside the loop incase the buffer has more than one line (SP packet buffering)
-    // if wrote last line, then close the page
-    if (pdf_Y < bottomMargin) // lineHeight + bottomMargin
-        pdf_end_page();
-#endif // BUILD_APPLE
+        // if wrote last line, then close the page
+        if (pdf_Y < bottomMargin) // lineHeight + bottomMargin
+            pdf_end_page();
 
     } while (i < n && (cc != ATASCII_EOL));
-
-#ifndef BUILD_APPLE
-    // if wrote last line, then close the page
-    if (pdf_Y < bottomMargin) // lineHeight + bottomMargin
-        pdf_end_page();
-#endif // BUILD_APPLE
 
     return true;
 }

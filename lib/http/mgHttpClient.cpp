@@ -36,6 +36,7 @@
 #endif
 
 #include "fnSystem.h"
+#include "httpUserAgent.h"
 #include "utils.h"
 #include "mgHttpClient.h"
 
@@ -249,11 +250,11 @@ bool mgHttpClient::begin(std::string url)
     _post_data = nullptr;
     _post_datalen = 0;
 
+    _active = nullptr;
+    _conn = nullptr;
     _handle.reset(new mg_mgr());
     if (_handle == nullptr)
         return false;
-
-    _conn = nullptr; // fresh manager, any previous connection is invalid
 
     _url = url;
     // For mongoose, lowercase the first 5 characters of the URL, assuming it starts with http:// or https://
@@ -331,6 +332,7 @@ int mgHttpClient::read(uint8_t *dest_buffer, int dest_bufflen)
 void mgHttpClient::close()
 {
     Debug_println("mgHttpClient::close");
+    _active = nullptr;
     _buffer_str.clear();
     _processed = false;
     _progressed = false;
@@ -397,6 +399,8 @@ void mgHttpClient::handle_connect(struct mg_connection *c)
 #endif
         opts.name = host;
         mg_tls_init(c, &opts);
+        if (_active != c)
+            return;
     }
 
     // reset response status code
@@ -414,7 +418,7 @@ void mgHttpClient::handle_connect(struct mg_connection *c)
     send_request(c);
 
     // Remember the connection so a keep-alive session can reuse it next request.
-    if (_keep_alive)
+    if (_keep_alive && _active == c)
         _conn = c;
 }
 
@@ -446,6 +450,10 @@ void mgHttpClient::send_request(struct mg_connection *c)
                             "Host: %.*s\r\n"
                             "Connection: %s\r\n",
                             method_str, mg_url_uri(url), (int)host.len, host.buf, conn_hdr);
+
+            // A caller-supplied User-Agent goes out with the custom headers below
+            if (_request_headers.find("User-Agent") == _request_headers.end())
+                mg_printf(c, "User-Agent: %s\r\n", http_user_agent());
 
             // send auth header
             if (!_username.empty())
@@ -497,7 +505,7 @@ void mgHttpClient::handle_read(struct mg_connection *c)
     Debug_printf("  Received: %lu\n", c->recv.len);
 #endif
 
-    if (_transaction_begin)
+    while (_transaction_begin)
     {
         // Waiting for all headers to arrive
         struct mg_http_message hm;
@@ -518,11 +526,19 @@ void mgHttpClient::handle_read(struct mg_connection *c)
 #endif
         if (hdrs_len > 0)
         {
+            // Skip interim headers, but preserve the existing 101 response handling.
+            if (mg_http_status(&hm) >= 100 && mg_http_status(&hm) < 200 && mg_http_status(&hm) != 101)
+            {
+                mg_iobuf_del(&c->recv, 0, hdrs_len);
+                continue;
+            }
             // We received all headers
             process_response_headers(c, hm, hdrs_len);
             _transaction_begin = false; // indicate the headers are processed
             _processed = true; // stop polling, headers are available
         }
+        else
+            return;
     }
 
     // Append body data to buffer, if any
@@ -558,7 +574,7 @@ void mgHttpClient::process_response_headers(struct mg_connection *c, struct mg_h
         }
     }
 
-    // Record the declared length so keep-alive knows when the body is complete
+    // Record the declared length so message completion is independent of reuse
     // without waiting for a socket close.
     _declared_len = -1;
     struct mg_str *clh = mg_http_get_header(&hm, "Content-Length");
@@ -567,8 +583,10 @@ void mgHttpClient::process_response_headers(struct mg_connection *c, struct mg_h
         std::string cls(clh->buf, clh->len);
         _declared_len = atol(cls.c_str());
     }
-    // A HEAD (or 204/304) carries no body: it is complete as soon as headers arrive.
-    if (_keep_alive && (_method == HTTP_HEAD || _status_code == 204 || _status_code == 304))
+    // Retain HEAD/101 reuse behavior; final no-body responses complete independently of reuse.
+    if ((_method == HTTP_HEAD && (_status_code >= 200 || (_status_code == 101 && _keep_alive))) ||
+        _status_code == 204 || _status_code == 304 ||
+        (!_is_chunked && _declared_len == 0))
         _transaction_done = true;
 
 #ifdef VERBOSE_HTTP
@@ -656,9 +674,8 @@ void mgHttpClient::process_body_data(struct mg_connection *c, char *data, int le
 #ifdef VERBOSE_HTTP
                 Debug_printf("mgHttpClient: Final chunk received, body=%d bytes\n", _content_length);
 #endif
-                // Keep-alive: socket stays open, so finish here, not on close.
-                if (_keep_alive)
-                    _transaction_done = true;
+                // Message completion does not depend on connection reuse.
+                _transaction_done = true;
             }
             o += cl;
         }
@@ -692,8 +709,8 @@ void mgHttpClient::process_body_data(struct mg_connection *c, char *data, int le
         c->recv.len = 0;   // cleanup mongoose receive buffer
         _processed = true; // stop polling, data is available in _buffer_str
 
-        // Keep-alive: server won't close, so detect end-of-body via Content-Length.
-        if (_keep_alive && _declared_len >= 0 && _body_received >= _declared_len)
+        // A fixed-length message is complete independently of connection reuse.
+        if (_declared_len >= 0 && _body_received >= _declared_len)
             _transaction_done = true;
     }
 }
@@ -747,6 +764,11 @@ void mgHttpClient::_httpevent_handler(struct mg_connection *c, int ev, void *ev_
 {
     // // Our user_data should be a pointer to our mgHttpClient object
     mgHttpClient *client = (mgHttpClient *)c->fn_data;
+    // OPEN precedes synchronous CONNECT/ERROR callbacks inside mg_connect().
+    if (ev == MG_EV_OPEN)
+        client->_active = c;
+    if (c != client->_active)
+        return;
     bool progress = true;
 
     switch (ev)
@@ -763,18 +785,23 @@ void mgHttpClient::_httpevent_handler(struct mg_connection *c, int ev, void *ev_
 #ifdef VERBOSE_HTTP
         Debug_printf("mgHttpClient: Connection closed\n");
 #endif
-        if (client->_is_chunked && !client->_chunked_complete && client->_status_code >= 200 && client->_status_code < 400)
+        if (client->_is_chunked && !client->_chunked_complete && !client->_transaction_done &&
+            client->_status_code >= 200 && client->_status_code < 400)
         {
             Debug_println("mgHttpClient: Chunked response ended before final chunk");
             client->_status_code = 902; // Fake HTTP status code to indicate truncated chunked body. Maybe should be 204-"Connection was reset during read/write"
         }
-        client->_conn = nullptr; // connection gone; a keep-alive reuse must reconnect
+        if (client->_conn == c)
+            client->_conn = nullptr;
+        client->_active = nullptr;
         client->_transaction_done = true;
         break;
 
     case MG_EV_ERROR:
         Debug_printf("mgHttpClient: Error - %s\n", (const char*)ev_data);
-        client->_conn = nullptr;
+        if (client->_conn == c)
+            client->_conn = nullptr;
+        client->_active = nullptr;
         client->_transaction_done = true;
         client->_status_code = 901; // Fake HTTP status code to indicate connection error
         break;
@@ -841,6 +868,7 @@ int mgHttpClient::_perform()
  */
 void mgHttpClient::_perform_connect()
 {
+    _active = nullptr;
     _status_code = -1;
     _content_length = 0;
     _is_chunked = false;
@@ -853,6 +881,7 @@ void mgHttpClient::_perform_connect()
 
     if (_handle == nullptr)
     {
+        _conn = nullptr;
         _transaction_done = true;
         _status_code = 900; // Fake HTTP status code to indicate general error
         return;
@@ -862,11 +891,17 @@ void mgHttpClient::_perform_connect()
     {
         // Reuse the keep-alive connection. If the peer dropped it, the poll
         // surfaces MG_EV_CLOSE and the caller retries on a fresh connection.
+        _active = _conn;
         send_request(_conn);
     }
     else
     {
-        mg_connect(_handle.get(), _url.c_str(), _httpevent_handler, this);  // Create client connection
+        _conn = nullptr;
+        if (mg_connect(_handle.get(), _url.c_str(), _httpevent_handler, this) == nullptr)
+        {
+            _transaction_done = true;
+            _status_code = 900;
+        }
     }
 }
 

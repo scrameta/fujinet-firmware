@@ -1,9 +1,10 @@
 /**
- * fnTcpClientSecure - blocking TLS client socket (esp-tls on ESP, mongoose on PC).
+ * fnTcpClientSecure - TLS client socket (esp-tls on ESP, mongoose on PC).
  */
 
 #include "fnTcpClientSecure.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "../../include/debug.h"
@@ -13,14 +14,15 @@
 #include "esp_tls.h"
 #include "esp_crt_bundle.h"
 #include "lwip/sockets.h"
+#include <fcntl.h>
 #else
 #include "mongoose.h"
 #include <cstdlib>
 #include <sstream>
 #endif
 
-// Backend read timeout per fill() call; the outer readLine/readN loops enforce
-// the caller's overall deadline.
+// Longest single wait in fill() or write(); readLine/readN loop until the
+// caller's own deadline.
 #define FNTLS_FILL_MS 2000
 
 fnTcpClientSecure::fnTcpClientSecure() {}
@@ -34,11 +36,11 @@ bool fnTcpClientSecure::connect(const std::string &host, uint16_t port, uint32_t
 {
     _host = host;
     _rx.clear();
-    _error = false;
-    _connected = false;
 
     esp_tls_cfg_t cfg = {};
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    // With no CA source, esp-tls skips verification (CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY).
+    if (_verify == TLS_VERIFY::PEER)
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.timeout_ms = (int)timeout_ms;
 
     esp_tls_t *tls = esp_tls_init();
@@ -54,52 +56,97 @@ bool fnTcpClientSecure::connect(const std::string &host, uint16_t port, uint32_t
     }
     _tls = tls;
 
-    int sockfd = -1;
-    if (esp_tls_get_conn_sockfd(tls, &sockfd) == ESP_OK && sockfd >= 0)
+    if (esp_tls_get_conn_sockfd(tls, &_sockfd) != ESP_OK || _sockfd < 0)
     {
-        struct timeval tv;
-        tv.tv_sec = FNTLS_FILL_MS / 1000;
-        tv.tv_usec = (FNTLS_FILL_MS % 1000) * 1000;
-        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        _sockfd = sockfd;
+        stop();
+        return false;
     }
+    // The socket never blocks; fill() and write() wait with select() instead.
+    int flags = fcntl(_sockfd, F_GETFL, 0);
+    if (flags < 0 || fcntl(_sockfd, F_SETFL, flags | O_NONBLOCK) < 0)
+    {
+        Debug_printf("fnTcpClientSecure: cannot make the socket non-blocking\r\n");
+        stop();
+        return false;
+    }
+    int nodelay = 1;
+    setsockopt(_sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-    _connected = true;
     return true;
+}
+
+bool fnTcpClientSecure::connected() const
+{
+    return _tls != nullptr;
+}
+
+// Whether the socket becomes ready, within timeout_ms, for what esp-tls asked for.
+static bool socket_ready(int sockfd, int tls_want, uint32_t timeout_ms)
+{
+    fd_set ready;
+    FD_ZERO(&ready);
+    FD_SET(sockfd, &ready);
+    struct timeval wait_time;
+    wait_time.tv_sec = timeout_ms / 1000;
+    wait_time.tv_usec = (timeout_ms % 1000) * 1000;
+    bool sending = tls_want == ESP_TLS_ERR_SSL_WANT_WRITE;
+    return select(sockfd + 1, sending ? nullptr : &ready, sending ? &ready : nullptr, nullptr,
+                  &wait_time) > 0;
+}
+
+int fnTcpClientSecure::pull()
+{
+    if (!_tls)
+        return -1;
+    uint8_t buf[512];
+    int got = esp_tls_conn_read(static_cast<esp_tls_t *>(_tls), buf, sizeof(buf));
+    if (got > 0)
+    {
+        _rx.append(reinterpret_cast<char *>(buf), got);
+        return got;
+    }
+    if (got == ESP_TLS_ERR_SSL_WANT_READ || got == ESP_TLS_ERR_SSL_WANT_WRITE)
+        return 0; // no whole record yet
+    stop();       // got == 0 (closed) or error
+    return -1;
 }
 
 int fnTcpClientSecure::fill(uint32_t timeout_ms)
 {
-    (void)timeout_ms; // governed by SO_RCVTIMEO
     if (!_tls)
         return -1;
-    uint8_t buf[512];
-    int r = esp_tls_conn_read((esp_tls_t *)_tls, buf, sizeof(buf));
-    if (r > 0)
-    {
-        _rx.append((char *)buf, r);
-        return r;
-    }
-    if (r == ESP_TLS_ERR_SSL_WANT_READ || r == ESP_TLS_ERR_SSL_WANT_WRITE)
-        return 0; // socket timeout / retry
-    return -1;    // r == 0 (closed) or error
+    // mbedTLS may already hold decrypted bytes the socket no longer shows.
+    if (esp_tls_get_bytes_avail(static_cast<esp_tls_t *>(_tls)) <= 0
+        && !socket_ready(_sockfd, ESP_TLS_ERR_SSL_WANT_READ, timeout_ms))
+        return 0;
+    return pull();
 }
 
-size_t fnTcpClientSecure::write(const std::string &s)
+size_t fnTcpClientSecure::available()
+{
+    while (pull() > 0)
+        ;
+    return _rx.size();
+}
+
+size_t fnTcpClientSecure::write(const uint8_t *buf, size_t size)
 {
     if (!_tls)
         return 0;
     size_t sent = 0;
-    while (sent < s.size())
+    while (sent < size)
     {
-        int w = esp_tls_conn_write((esp_tls_t *)_tls, s.data() + sent, s.size() - sent);
-        if (w > 0)
-            sent += w;
-        else if (w == ESP_TLS_ERR_SSL_WANT_READ || w == ESP_TLS_ERR_SSL_WANT_WRITE)
-            continue;
+        int wrote = esp_tls_conn_write(static_cast<esp_tls_t *>(_tls), buf + sent, size - sent);
+        if (wrote > 0)
+            sent += wrote;
+        else if (wrote == ESP_TLS_ERR_SSL_WANT_READ || wrote == ESP_TLS_ERR_SSL_WANT_WRITE)
+        {
+            if (!socket_ready(_sockfd, wrote, FNTLS_FILL_MS))
+                break;
+        }
         else
         {
-            _error = true;
+            stop();
             break;
         }
     }
@@ -113,7 +160,7 @@ void fnTcpClientSecure::stop()
         esp_tls_conn_destroy((esp_tls_t *)_tls);
         _tls = nullptr;
     }
-    _connected = false;
+    _sockfd = -1;
 }
 
 // ─── PC backend (mongoose) ────────────────────────────────────────────────────
@@ -170,11 +217,19 @@ void fnTcpClientSecure::ev_handler(struct mg_connection *c, int ev, void *ev_dat
 #ifdef SKIP_SERVER_CERT_VERIFY
         opts.skip_verification = 1;
 #else
-        opts.ca = mg_str_n(self->_certStore.data(), self->_certStore.size());
+        if (self->_verify == TLS_VERIFY::PEER)
+            opts.ca = mg_str_n(self->_certStore.data(), self->_certStore.size());
 #endif
         opts.name = mg_str(self->_host.c_str());
         mg_tls_init(c, &opts);
-        self->_connected = true;
+        // Without a CA mongoose skips the hostname, and with it SNI; set it here.
+        if (opts.ca.len == 0 && c->is_tls)
+        {
+            int res = mbedtls_ssl_set_hostname(&static_cast<struct mg_tls *>(c->tls)->ssl,
+                                               self->_host.c_str());
+            if (res != 0)
+                mg_error(c, "SNI %#x", -res);
+        }
         break;
     }
     case MG_EV_READ:
@@ -182,12 +237,7 @@ void fnTcpClientSecure::ev_handler(struct mg_connection *c, int ev, void *ev_dat
         mg_iobuf_del(&c->recv, 0, c->recv.len);
         break;
     case MG_EV_ERROR:
-        self->_error = true;
-        self->_connected = false;
-        self->_conn = nullptr;
-        break;
     case MG_EV_CLOSE:
-        self->_connected = false;
         self->_conn = nullptr;
         break;
     default:
@@ -199,8 +249,6 @@ bool fnTcpClientSecure::connect(const std::string &host, uint16_t port, uint32_t
 {
     _host = host;
     _rx.clear();
-    _error = false;
-    _connected = false;
 
     _mgr = new mg_mgr();
     mg_mgr_init(_mgr);
@@ -208,23 +256,31 @@ bool fnTcpClientSecure::connect(const std::string &host, uint16_t port, uint32_t
 
     std::string url = "tcp://" + host + ":" + std::to_string(port);
     _conn = mg_connect(_mgr, url.c_str(), ev_handler, this);
-    if (_conn == nullptr)
-    {
-        _error = true;
-        return false;
-    }
 
     uint64_t start = fnSystem.millis();
-    while (!_connected && !_error)
+    while (_conn != nullptr && !connected())
     {
-        mg_mgr_poll(_mgr, 50);
         if (fnSystem.millis() - start > timeout_ms)
         {
-            _error = true;
+            stop();
             break;
         }
+        mg_mgr_poll(_mgr, 50);
     }
-    return _connected && !_error;
+    return connected();
+}
+
+// A mongoose connection is usable once mg_tls_init() succeeded and the handshake finished.
+bool fnTcpClientSecure::connected() const
+{
+    return _conn != nullptr && _conn->is_tls && !_conn->is_tls_hs;
+}
+
+size_t fnTcpClientSecure::available()
+{
+    if (_mgr != nullptr)
+        mg_mgr_poll(_mgr, 0);
+    return _rx.size();
 }
 
 int fnTcpClientSecure::fill(uint32_t timeout_ms)
@@ -238,19 +294,19 @@ int fnTcpClientSecure::fill(uint32_t timeout_ms)
         mg_mgr_poll(_mgr, 50);
         if (_rx.size() > before)
             return (int)(_rx.size() - before);
-        if (_error || _conn == nullptr)
+        if (_conn == nullptr)
             return -1;
     } while (fnSystem.millis() - start <= timeout_ms);
     return 0;
 }
 
-size_t fnTcpClientSecure::write(const std::string &s)
+size_t fnTcpClientSecure::write(const uint8_t *buf, size_t size)
 {
     if (_conn == nullptr)
         return 0;
-    mg_send(_conn, s.data(), s.size());
+    mg_send(_conn, buf, size);
     mg_mgr_poll(_mgr, 0);
-    return s.size();
+    return size;
 }
 
 void fnTcpClientSecure::stop()
@@ -261,7 +317,6 @@ void fnTcpClientSecure::stop()
         mg_mgr_poll(_mgr, 0);
         _conn = nullptr;
     }
-    _connected = false;
     if (_mgr != nullptr)
     {
         mg_mgr_free(_mgr);
@@ -273,6 +328,19 @@ void fnTcpClientSecure::stop()
 #endif // ESP_PLATFORM
 
 // ─── shared line / count reads ────────────────────────────────────────────────
+
+size_t fnTcpClientSecure::write(const std::string &text)
+{
+    return write(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+}
+
+size_t fnTcpClientSecure::read(uint8_t *buf, size_t size)
+{
+    size_t count = std::min(size, available());
+    memcpy(buf, _rx.data(), count);
+    _rx.erase(0, count);
+    return count;
+}
 
 bool fnTcpClientSecure::readLine(std::string &out, uint32_t timeout_ms)
 {

@@ -1,22 +1,16 @@
 #ifdef BUILD_ADAM
 
 #include "disk.h"
+#include "debug.h"
 
-#include <memory.h>
-#include <string.h>
-
-#include "../../include/debug.h"
-
-#include "media.h"
-#include "utils.h"
-#include "fuji_endian.h"
+#define DDP_BLOCK_SIZE 1024
+// The computer formats a disk by asking for this block.
+static constexpr uint32_t FORMAT_BLOCK = 0xFACE;
 
 adamDisk::adamDisk()
 {
     device_active = false;
     blockNum = 0;
-    status_response.length = htole16(1024);
-    status_response.devtype = ADAMNET_DEVTYPE_BLOCK;
 #ifndef ESP_PLATFORM
     _pc_no_response_deadline = true;
 #endif
@@ -25,86 +19,67 @@ adamDisk::adamDisk()
 // Destructor
 adamDisk::~adamDisk()
 {
-    if (_media != nullptr)
-    {
-        delete _media;
-        _media = nullptr;
-    }
+    _media.reset();
 }
 
 void adamDisk::reset()
 {
     blockNum = INVALID_SECTOR_VALUE;
+    _lastBlockNum.reset();
     _receive_acked = false;
 
-    if (_media != nullptr)
-    {
-        _media->_media_last_block = INVALID_SECTOR_VALUE - 1;
-        _media->_media_controller_status = 0;
-    }
+    _status = STATUS_OK;
 }
 
-mediatype_t adamDisk::mount(fnFile *f, const char *filename, uint32_t disksize,
-                            disk_access_flags_t access_mode, mediatype_t disk_type)
+error_is_true adamDisk::mount(fnFile *fileh, const char *filename, uint32_t /*disksize*/,
+                              disk_access_flags_t access_mode, fujiHost * /*host*/)
 {
-    mediatype_t mt = MEDIATYPE_UNKNOWN;
-
     Debug_printf("disk MOUNT %s\n", filename);
 
-    // Destroy any existing MediaType
-    if (_media != nullptr)
-    {
-        delete _media;
-        _media = nullptr;
-    }
+    unmount();
 
-    // Determine MediaType based on filename extension
-    if (disk_type == MEDIATYPE_UNKNOWN && filename != nullptr)
-        disk_type = MediaType::discover_mediatype(filename);
-
-    switch (disk_type)
+    if (fileh == nullptr || filename == nullptr)
     {
-    case MEDIATYPE_DDP:
-        device_active = true;
-        _media = new MediaTypeDDP();
-        strcpy(_media->_disk_filename, filename);
-        mt = _media->mount(f, disksize);
-        break;
-    case MEDIATYPE_DSK:
-        _media = new MediaTypeDSK();
-        strcpy(_media->_disk_filename,filename);
-        mt = _media->mount(f, disksize);
-        device_active = true;
-        break;
-    case MEDIATYPE_ROM:
-        _media = new MediaTypeROM();
-        mt = _media->mount(f, disksize);
-        device_active = true;
-        break;
-    default:
         device_active = false;
-        break;
+        RETURN_ERROR_AS_TRUE();
     }
 
-    return mt;
+    _media = Formats::open<BlockMedia>(filename, fileh, nullptr,
+                                       !(access_mode & DISK_ACCESS_MODE_WRITE));
+    if (_media == nullptr)
+    {
+        device_active = false;
+        RETURN_ERROR_AS_TRUE();
+    }
+
+    device_active = true;
+    RETURN_SUCCESS_AS_FALSE();
 }
 
 void adamDisk::unmount()
 {
     Debug_print("disk UNMOUNT\n");
 
+    _lastBlockNum.reset();
+
     if (_media != nullptr)
     {
-        _media->unmount();
+        _media->close();
+        _media.reset();
+        _status = STATUS_OK;
         device_active = false;
     }
 }
 
-error_is_true adamDisk::write_blank(fnFile *fileh, uint32_t numBlocks)
+error_is_true adamDisk::write_blank(fnFile *fileh, const NewDiskRequest &req)
 {
     uint8_t buf[256];
 
-    for (uint32_t b = 0; b < numBlocks; b++)
+    // mount() takes the image size in 32 bits.
+    if (req.numBlocks == 0 || req.numBlocks > UINT32_MAX / 1024)
+        RETURN_ERROR_AS_TRUE();
+
+    for (uint32_t b = 0; b < req.numBlocks; b++)
     {
         memset(buf, 0xE5, 256);
 
@@ -117,98 +92,45 @@ error_is_true adamDisk::write_blank(fnFile *fileh, uint32_t numBlocks)
     RETURN_SUCCESS_AS_FALSE();
 }
 
-void adamDisk::adamnet_control_clr()
+void adamDisk::adamnet_control_send_block_num(const FujiAdamPacket &packet)
 {
-#ifdef ESP_PLATFORM
-    // Real bus only: stream the block only inside the master's window.
-    if (GET_TIMESTAMP() - SYSTEM_BUS.start_time >= 1500)
-        return;
-#endif
-    adamnet_response_send();
-}
+    u32le_t num;
 
-void adamDisk::adamnet_control_receive()
-{
-    if (_media == nullptr)
-        return;
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
+    memcpy(&num, packet.data()->data(), sizeof(num));
+    blockNum = num;
 
-    // Already ACKed this block's RECEIVE. The master re-polls RECEIVE while we
-    // read; a second ACK would desync the next block, so stay silent until a new
-    // block number resets us. (stall_silent: yield without discardInput().)
-    if (_receive_acked)
-    {
-        SYSTEM_BUS.stall_silent = true;
+    if (_media == nullptr) {
+        SYSTEM_BUS.transaction_error();
         return;
     }
 
-    // Seek emulation.
-    if (GET_TIMESTAMP() < _seek_deadline)
-    {
-        _seek_is_read = true;
-        _media->read(blockNum, nullptr);
-        SYSTEM_BUS.stall_silent = true;
-        return;
-    }
-
-    bool err = _media->read(blockNum, nullptr);
-
-    // Match a real drive's RECEIVE->ACK turnaround so the master masks
-    // interrupts for the coming block before we answer.
-    SYSTEM_BUS.wait_turnaround(ADAMNET_DISK_RECV_TURNAROUND_US);
-
-    if (err)
-        adamnet_response_nack(true);
-    else
-        adamnet_response_ack(true);
-
-    // Exactly one ACK per block: suppress the master's surplus re-poll RECEIVEs.
-    _receive_acked = true;
-}
-
-void adamDisk::adamnet_control_send_block_num()
-{
-    uint8_t x[8];
-
-    for (uint16_t i = 0; i < 5; i++)
-        x[i] = adamnet_recv();
-
-    adamnet_recv(); // CK -- consume the trailing checksum so the packet is fully read
-
-    blockNum = x[3] << 24 | x[2] << 16 | x[1] << 8 | x[0];
-
-    if (_media == nullptr)
-        return;
-
-    if (_media->num_blocks() < 0x10000UL) // Smaller than 64MB?
+    if (_media->blockCount() < 0x10000UL) // Smaller than 64MB?
     {
         blockNum &= 0xFFFF; // Mask off upper bits
     }
 
-    if (blockNum == 0xFACE)
-    {
-        _media->format(NULL);
-    }
-
-    SYSTEM_BUS.start_time=GET_TIMESTAMP();
-
-    adamnet_response_ack();
-
     Debug_printf("BLOCK: %lu\n", blockNum);
 
-    int64_t now = GET_TIMESTAMP();
-    // Each new block# starts unclassified; a following RECEIVE marks it a read.
-    _seek_is_read = false;
-    // New block operation: allow exactly one ACK for its RECEIVE sequence again.
-    _receive_acked = false;
-
-    bool already_cached = (_media->_media_last_block == blockNum);
-    if (blockNum != _seek_block ||
-        (now - _last_blocknum_us > ADAMNET_DISK_SEEK_NEWOP_US && !already_cached))
+    if (blockNum == FORMAT_BLOCK && !isReadOnly())
     {
-        _seek_block = blockNum;
-        _seek_deadline = now + ADAMNET_DISK_SEEK_US;
+        _lastBlockNum.reset();
+        _media->format();
     }
-    _last_blocknum_us = now;
+
+    if (_lastBlockNum != blockNum)
+    {
+        _lastBlockNum.reset();
+        if (_media->readBlock(blockNum, _lastBlock).is_error())
+        {
+            _status = STATUS_NO_BLOCK;
+            SYSTEM_BUS.transaction_error();
+            return;
+        }
+        _lastBlockNum = blockNum;
+    }
+    _status = STATUS_OK;
+    SYSTEM_BUS.transaction_send(_lastBlock.data(), DDP_BLOCK_SIZE);
 }
 
 void adamDisk::adamnet_control_send_block_data()
@@ -216,77 +138,59 @@ void adamDisk::adamnet_control_send_block_data()
     if (_media == nullptr)
         return;
 
-    adamnet_recv_buffer(_media->_media_blockbuff, 1024);
-    adamnet_recv(); // CK -- consume the trailing checksum so the packet is fully read
-    SYSTEM_BUS.start_time = GET_TIMESTAMP();
-    adamnet_response_ack();
-
-    if (is_config_device)
+    _lastBlockNum.reset();
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
+    ByteBuffer block(DDP_BLOCK_SIZE);
+    if (SYSTEM_BUS.transaction_get(block.data(), DDP_BLOCK_SIZE).is_error())
     {
-        Debug_printf("Refusing spurious write to read-only config device, block %lu\n", blockNum);
+        SYSTEM_BUS.transaction_error();
+        return;
+    }
+
+    if (isConfigDevice || isReadOnly())
+    {
+        Debug_printf("Refusing write to read-only disk, block %lu\n", blockNum);
         blockNum = 0xFFFFFFFF;
-        _media->_media_last_block = 0xFFFFFFFE;
+        SYSTEM_BUS.transaction_error();
         return;
     }
 
     Debug_printf("Block Data Write\n");
 
-    _media->write(blockNum, false);
+    error_is_true result = _media->writeBlock(blockNum, block);
+    _status = result.is_error() ? STATUS_NO_BLOCK : STATUS_OK;
 
     blockNum = 0xFFFFFFFF;
-    _media->_media_last_block = 0xFFFFFFFE;
+    if (result.is_error())
+    {
+        SYSTEM_BUS.transaction_error();
+        return;
+    }
+    SYSTEM_BUS.transaction_success();
 }
 
 void adamDisk::adamnet_control_send(const FujiAdamPacket &packet)
 {
-    uint16_t s = adamnet_recv_length();
-
-    if (s == 5)
-        adamnet_control_send_block_num();
-    else if (s == 1024)
+    if (packet.data()->size() == 5)
+        adamnet_control_send_block_num(packet);
+    else if (packet.data()->size() == DDP_BLOCK_SIZE)
         adamnet_control_send_block_data();
 }
 
-void adamDisk::adamnet_response_status()
+AdamNetStatus adamDisk::deviceStatus()
 {
-    if (_media != nullptr && _seek_is_read && GET_TIMESTAMP() < _seek_deadline)
-    {
-        SYSTEM_BUS.stall_silent = true;
-        return;
-    }
+    AdamNetStatus status;
 
+    status.length = DDP_BLOCK_SIZE;
+    status.devtype = ADAMNET_DEVTYPE::BLOCK;
+
+    status.status = 0x40;
     if (_media == nullptr)
-        status_response.status = 0x40 | STATUS_NO_MEDIA;
+        status.status |= STATUS_NO_MEDIA;
     else
-        status_response.status = 0x40 | _media->_media_controller_status;
+        status.status |= _status;
 
-#ifdef ESP_PLATFORM
-    // Real bus only: answer only inside the master's status window.
-    if (GET_TIMESTAMP() - SYSTEM_BUS.start_time >= 300)
-        return;
-#endif
-    virtualDevice::adamnet_response_status();
-}
-
-void adamDisk::adamnet_response_send()
-{
-    if (_media == nullptr)
-        return;
-
-    uint8_t c = adamnet_checksum(_media->_media_blockbuff, 1024);
-    uint8_t b[1028];
-
-    memcpy(&b[3], _media->_media_blockbuff, 1024);
-
-    b[0] = 0xB0 | _devnum;
-    b[1] = 0x04;
-    b[2] = 0x00;
-    b[1027] = c;
-
-    SYSTEM_BUS.wait_turnaround(ADAMNET_DISK_SEND_TURNAROUND_US);
-    SYSTEM_BUS.quiet_rx_for_send(true);
-    adamnet_send_buffer(b, sizeof(b));
-    SYSTEM_BUS.quiet_rx_for_send(false);
+    return status;
 }
 
 #endif /* BUILD_ADAM */

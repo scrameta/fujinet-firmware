@@ -11,6 +11,8 @@
 #include "fsFlash.h"
 #include "fujiDevice.h"
 #include "../../media/atari/diskType.h"
+#include "../../media/atari/casFSK.h"
+#include "cassetteFSK.h"
 
 #include "led.h"
 
@@ -94,10 +96,8 @@ size_t IRAM_ATTR t2k_encode_cb(const void *data, size_t data_size,
  *      file position (offset)
  * */
 
-//#define CASSETTE_FILE "/test.cas" // zaxxon
 #define CASSETTE_FILE "/csave" // basic program
 
-// copied from fuUART.cpp - figure out better way
 #define UART2_RX 33
 #define ESP_INTR_FLAG_DEFAULT 0
 #define BOXLEN 5
@@ -120,7 +120,7 @@ static void IRAM_ATTR cas_isr_handler(void *arg)
         delta = 0; // accumulator for boxcar filter
         for (uint8_t i = 0; i < BOXLEN; i++)
         {
-            delta += boxcar[i]; // accumulate internvals for averaging
+            delta += boxcar[i]; // accumulate intervals for averaging
         }
         delta /= BOXLEN; // normalize accumulator to make mean
         last = now; // remember when this was (maybe move up to right before if statement?)
@@ -156,7 +156,6 @@ int8_t softUART::service(uint8_t b)
             state_counter++;
             received_byte = 0; // clear data
             baud_clock = t;    // approx beginning of start bit
-//            Debug_println("Start bit received!");
         }
     }
     else if (t > baud_clock + period * state_counter + period / 4)
@@ -167,7 +166,6 @@ int8_t softUART::service(uint8_t b)
             {
                 buffer[index_in++] = received_byte;
                 state_counter = STARTBIT;
-//                Debug_printf("received %02X\n", received_byte);
                 if (b != 0)
                 {
                     Debug_println("Stop bit invalid!");
@@ -179,8 +177,6 @@ int8_t softUART::service(uint8_t b)
                 uint8_t bb = (b == 1) ? 0 : 1;
                 received_byte |= (bb << (state_counter - 1));
                 state_counter++;
-//                Debug_printf("bit %u ", state_counter - 1);
-//                Debug_printf("%u\n ", b);
             }
         }
         else
@@ -199,10 +195,10 @@ int8_t softUART::service(uint8_t b)
 
 void sioCassette::close_cassette_file()
 {
-    // for closing files used for writing
     if (_file != nullptr)
     {
         fnio::fclose(_file);
+        _file = nullptr;
         Debug_println("CAS file closed.");
     }
 }
@@ -237,15 +233,28 @@ void sioCassette::open_cassette_file(FileSystem *_FS)
 //************************************************************************************************************
 
 
+void sioCassette::stop_fsk_loader()
+{
+#if defined(ESP_PLATFORM) && defined(BUILD_ATARI)
+    _fsk_loader.stop();
+#endif
+}
+
 void sioCassette::umount_cassette_file()
 {
+        stop_fsk_loader();
+        _rewind_request.discard();
+        ++_tape_generation;
         unmount_turbo_loader();
-        Debug_println("CAS file closed.");
+        close_cassette_file();
         _mounted = false;
 }
 
 void sioCassette::mount_cassette_file(fnFile *f, size_t fz)
 {
+    stop_fsk_loader();
+    _rewind_request.discard();
+    ++_tape_generation;
     tape_offset = 0;
     if (cassetteMode == cassette_mode_t::playback)
     {
@@ -254,18 +263,19 @@ void sioCassette::mount_cassette_file(fnFile *f, size_t fz)
         filesize = fz;
         check_for_FUJI_file();
 
-        // If turbo format, mount loader XEX on a free disk slot
+        // If turbo format, mount loader XEX on a free disk drive
         if (tape_flags.turbo2000 || tape_flags.qros)
             mount_turbo_loader();
     }
     else
     {
+        fnio::fclose(f); // nothing here keeps it
         // CONFIG does not mount a CAS file for writing - only read only.
-        // disk mount (mediatype_t sioDisk::mount(FILE *f, const char *filename, uint32_t disksize, mediatype_t disk_type))
+        // disk mount (mediatype_t sioDisk::mount(fnFile *f, const char *filename, uint32_t disksize, disk_access_flags_t access_mode, mediatype_t disk_type))
         // mounts a CAS file by calling this function.
         // There is no facility to specify an output file for writing to C: or CSAVE
         // so instead of using the file mounted in slot 8 by CONFIG, create an output file with some serial number
-        // files are created with the cassette is enabled.
+        // files are created when the cassette is enabled.
 
     }
 
@@ -274,6 +284,9 @@ void sioCassette::mount_cassette_file(fnFile *f, size_t fz)
 
 void sioCassette::sio_enable_cassette()
 {
+    // before anything below decides from the position of the tape
+    apply_pending_rewind();
+
     cassetteActive = true;
 
     if (cassetteMode == cassette_mode_t::playback)
@@ -302,7 +315,7 @@ void sioCassette::sio_enable_cassette()
                 Debug_println("error attaching cassette data reading interrupt");
                 return;
             }
-        // TODO: do i need to unhook isr handler when cassette is disabled?
+        // TODO: do I need to unhook the ISR handler when the cassette is disabled?
 
         Debug_println("stopped hardware UART");
 #ifdef DEBUG
@@ -310,27 +323,12 @@ void sioCassette::sio_enable_cassette()
 #endif
         Debug_printf("set pin to input. Value is %d\n", a);
         Debug_println("Writing FUJI File HEADERS");
-    #if 0
-        fprintf(_file, "FUJI");
-        fputc(16, _file);
-        fputc(0, _file);
-        fputc(0, _file);
-        fputc(0, _file);
-        fprintf(_file, "FujiNet CAS File");
-
-        fprintf(_file, "baud");
-        fputc(0, _file);
-        fputc(0, _file);
-        fputc(0x58, _file);
-        fputc(0x02, _file);
-    #else
         unsigned char headers[] = {
             'F', 'U', 'J', 'I', 16, 0, 0, 0,
             'F', 'u', 'j', 'i', 'N', 'e', 't', ' ', 'C', 'A', 'S', ' ', 'F', 'i', 'l', 'e',
             'b', 'a', 'u', 'd', 0, 0, 0x58, 0x02
         };
         fnio::fwrite(headers, sizeof(headers), 1, _file);
-    #endif
         fnio::fflush(_file);
         tape_offset = fnio::ftell(_file);
         block++;
@@ -370,6 +368,14 @@ void sioCassette::sio_handle_cassette()
 {
     if (cassetteMode == cassette_mode_t::playback)
     {
+        apply_pending_rewind();
+
+        // Turbo 2000 plays the whole tape in one call and never leaves the start between calls, so
+        // there is nothing for the trail to follow. For the others a completed record moves the tape on.
+        const size_t before = tape_offset;
+        _trail.sync(_tape_generation, before);
+        _record_ms = CAS_LEGACY_BLOCK_MS; // FUJI and QROS records say how long they took
+
         if (tape_flags.turbo2000)
             tape_offset = send_turbo2000_tape_block(tape_offset);
         else if (tape_flags.qros)
@@ -378,6 +384,9 @@ void sioCassette::sio_handle_cassette()
             tape_offset = send_FUJI_tape_block(tape_offset);
         else
             tape_offset = send_tape_block(tape_offset);
+
+        if (!tape_flags.turbo2000 && tape_offset > before)
+            _trail.played(tape_offset, _record_ms, baud);
 
         // if after trying to send data, still at the start, then turn off tape
         if (tape_offset == 0 || !cassetteActive)
@@ -395,8 +404,41 @@ void sioCassette::rewind()
 {
     // Is this all that's needed? -tschak
     tape_offset = 0;
+    baud = CAS_DEFAULT_BAUD;
     t2k_boot_sent = false;
     qros_boot_sent = false;
+    _trail.restart();
+}
+
+// Runs on the task that plays the tape, where the tape is at rest: when the cassette is enabled and
+// before each record while it plays. A rewind asked for while a Turbo 2000 run is under way waits for
+// the run to end, as that runs the tape to its end without returning.
+void sioCassette::apply_pending_rewind()
+{
+    const CassetteRewind request = _rewind_request.take(cassetteMode == cassette_mode_t::playback);
+    if (request.kind == CassetteRewind::Kind::none)
+        return;
+
+#ifdef ESP_PLATFORM
+    // the waveforms of the old position must not outlive it
+    turbo2000_deinit_rmt();
+    qros_pilot_off();
+#endif
+
+    if (request.kind == CassetteRewind::Kind::to_start)
+    {
+        Debug_println("rewind: to the start");
+        rewind();
+        return;
+    }
+
+    // seconds: a lookup in what has been played, with no access to the file
+    _trail.sync(_tape_generation, tape_offset);
+    const CassetteBoundary target = _trail.rewind_by(request.seconds);
+    tape_offset = target.offset;
+    baud = target.baud;
+    Debug_printf("rewind: %u s back to offset %u\n", static_cast<unsigned>(request.seconds),
+                 static_cast<unsigned>(tape_offset));
 }
 
 void sioCassette::set_buttons(bool play_record)
@@ -419,7 +461,6 @@ void sioCassette::set_pulldown(bool resistor)
 
 void sioCassette::Clear_atari_sector_buffer(uint16_t len)
 {
-    //Maze atari_sector_buffer
     unsigned char *ptr;
     ptr = atari_sector_buffer;
     do
@@ -434,16 +475,10 @@ size_t sioCassette::send_tape_block(size_t offset)
     unsigned char *p = atari_sector_buffer + BLOCK_LEN - 1;
     unsigned char i, r;
 
-    // if (offset < FileInfo.vDisk->size) {     //data record
     if (offset < filesize)
     { //data record
-#ifdef DEBUG
-        //print_str(35,132,2,Yellow,window_bg, (char*) atari_sector_buffer);
-        //sprintf_P((char*)atari_sector_buffer,PSTR("Block %u / %u "),offset/BLOCK_LEN+1,(FileInfo.vDisk->size-1)/BLOCK_LEN+1);
-#endif
         Debug_printf("Block %u of %u \r\n", offset / BLOCK_LEN + 1, filesize / BLOCK_LEN + 1);
         //read block
-        //r = faccess_offset(FILE_ACCESS_READ, offset, BLOCK_LEN);
         fnio::fseek(_file, offset, SEEK_SET);
         r = fnio::fread(atari_sector_buffer, 1, BLOCK_LEN, _file);
 
@@ -465,9 +500,6 @@ size_t sioCassette::send_tape_block(size_t offset)
     }
     else
     { //this is the last/end record
-#ifdef DEBUG
-        //print_str_P(35, 132, 2, Yellow, window_bg, PSTR("End  "));
-#endif
         Debug_println("CASSETTE END");
         Clear_atari_sector_buffer(BLOCK_LEN + 3);
         atari_sector_buffer[2] = 0xfe; //mark end record
@@ -475,12 +507,10 @@ size_t sioCassette::send_tape_block(size_t offset)
     }
     atari_sector_buffer[0] = 0x55; //sync marker
     atari_sector_buffer[1] = 0x55;
-    // USART_Send_Buffer(atari_sector_buffer, BLOCK_LEN + 3);
     SYSTEM_BUS.write(atari_sector_buffer, BLOCK_LEN + 3);
-    //USART_Transmit_Byte(get_checksum(atari_sector_buffer, BLOCK_LEN + 3));
     SYSTEM_BUS.write(sio_checksum(atari_sector_buffer, BLOCK_LEN + 3));
     SYSTEM_BUS.flushOutput(); // wait for all data to be sent just like a tape
-    // _delay_ms(300); //PRG(0-N) + PRWT(0.25s) delay
+    // PRG(0-N) + PRWT(0.25s) delay
     fnSystem.delay(300);
     return (offset);
 }
@@ -585,16 +615,20 @@ void sioCassette::check_for_FUJI_file()
         Debug_println("Not a FUJI File");
     }
 
-    if (tape_flags.turbo2000)
-        baud = 600; // nominal, not used for UART — RMT bypasses UART
-    else if (tape_flags.turbo)
-        baud = 1000;
-    else
-        baud = 600;
+    baud = 600; // nominal for Turbo 2000, whose RMT bypasses the UART
 
     block = 0;
     return;
 }
+
+#ifdef ESP_PLATFORM
+// Polled by cassette_fsk_play_run() while a run's RMT transmission is in
+// flight, so it can abort a run whose MOTOR has genuinely dropped.
+static bool cassette_fsk_motor_dropped(void *ctx)
+{
+    return static_cast<sioCassette *>(ctx)->motor_dropped();
+}
+#endif
 
 size_t sioCassette::send_FUJI_tape_block(size_t offset)
 {
@@ -607,7 +641,7 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
 
     size_t starting_offset = offset;
 
-    while (offset < filesize) // FileInfo.vDisk->size)
+    while (offset < filesize)
     {
         // looking for a data header while handling baud changes along the way
         Debug_printf("Offset: %u\r\n", offset);
@@ -623,13 +657,15 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
             block++;
             break;
         }
+        else if (fsk_is_chunk_type(p)) // is an fsk header? delegate below, same as a data header
+        {
+            break;
+        }
         else if (p[0] == 'b' && //is a baud header?
                  p[1] == 'a' &&
                  p[2] == 'u' &&
                  p[3] == 'd')
         {
-            if (tape_flags.turbo) //ignore baud hdr
-                continue;
             baud = hdr->irg_length;
             SYSTEM_BUS.setBaudrate(baud);
         }
@@ -638,11 +674,15 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
 
     // TO DO : check that "data" record was actually found - not done by SDrive until after IRG by checking offset<filesize
 
+    const bool is_fsk = fsk_is_chunk_type(p);
+    const size_t fsk_header_offset = offset;
+
     gap = hdr->irg_length; //save GAP
     len = hdr->chunk_length;
+    if (!is_fsk)
+        _record_ms = cas_data_record_ms(gap, len, baud); // fsk sets _record_ms itself, below, from the played run
     Debug_printf("Baud: %u Length: %u Gap: %u ", baud, len, gap);
 
-    // TO DO : turn on LED
     fnLedManager.set(eLed::LED_BUS, true);
     while (gap)
     {
@@ -669,6 +709,23 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
 
     // wait until after delay for new line so can see it in timestamp
     Debug_printf("\r\n");
+
+    if (is_fsk)
+    {
+#ifdef ESP_PLATFORM
+        const CassetteFSKPlayResult fsk_result = cassette_fsk_play_run(
+            _file, filesize, fsk_header_offset, len, cassette_fsk_motor_dropped, this, _fsk_loader);
+        _record_ms = gap > UINT32_MAX - fsk_result.waveform_ms
+            ? UINT32_MAX : gap + fsk_result.waveform_ms;
+        if (fsk_result.status != CassetteFSKStatus::ok)
+            return starting_offset; // fail safe: replay the same run from the same point next call
+        return fsk_result.next_offset;
+#else
+        // No RMT on this platform: skip the chunk, same as any unrecognized
+        // chunk type falls through today.
+        return fsk_header_offset + sizeof(struct tape_FUJI_hdr) + len;
+#endif
+    }
 
     if (offset < filesize)
     {
@@ -707,16 +764,9 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
             }
             first = 0;
         }
-        /*         if (block == 0)
-        {
-            // TO DO : why does Sdrive do this?
-            //_delay_ms(200); //add an end gap to be sure
-            fnSystem.delay(200);
-        } */
     }
     else
     {
-        //block = 0;
         offset = 0;
     }
     return (offset);
@@ -733,18 +783,12 @@ size_t sioCassette::receive_FUJI_tape_block(size_t offset)
     uint64_t tic = fnSystem.millis();
 
     // write out data here to file
-    #if 0
-    offset += fprintf(_file, "data");
-    offset += fputc(BLOCK_LEN + 4, _file); // 132 bytes
-    offset += fputc(0, _file);
-    #else
     unsigned char data_head[] = {
         'd', 'a' ,'t', 'a', BLOCK_LEN + 4, 0
     };
     offset += fnio::fwrite(data_head, sizeof(data_head), 1, _file);
-    #endif
 
-    while (!casUART.available()) // && motor_line()
+    while (!casUART.available())
         casUART.service(decode_fsk());
     uint16_t irg = fnSystem.millis() - tic - 10000 / casUART.get_baud(); // adjust for first byte
     Debug_printf("irg %u\n", irg);
@@ -753,13 +797,13 @@ size_t sioCassette::receive_FUJI_tape_block(size_t offset)
     atari_sector_buffer[idx++] = b;
     Debug_printf("marker 1: %02x\n", b);
 
-    while (!casUART.available()) // && motor_line()
+    while (!casUART.available())
         casUART.service(decode_fsk());
     b = casUART.read(); // should be 0x55
     atari_sector_buffer[idx++] = b;
     Debug_printf("marker 2: %02x\n", b);
 
-    while (!casUART.available()) // && motor_line()
+    while (!casUART.available())
         casUART.service(decode_fsk());
     b = casUART.read(); // control byte
     atari_sector_buffer[idx++] = b;
@@ -768,16 +812,14 @@ size_t sioCassette::receive_FUJI_tape_block(size_t offset)
     int i = 0;
     while (i < BLOCK_LEN)
     {
-        while (!casUART.available()) // && motor_line()
+        while (!casUART.available())
             casUART.service(decode_fsk());
         b = casUART.read(); // data
         atari_sector_buffer[idx++] = b;
-//        Debug_printf(" %02x", b);
         i++;
     }
-//    Debug_printf("\n");
 
-    while (!casUART.available()) // && motor_line()
+    while (!casUART.available())
         casUART.service(decode_fsk());
     b = casUART.read(); // checksum
     atari_sector_buffer[idx++] = b;
@@ -812,8 +854,6 @@ uint8_t sioCassette::decode_fsk()
             out = 1;
         last_output = out;
     }
-    // Debug_printf("%lu, ", fnSystem.micros());
-    // Debug_printf("%u\n", out);
     return out;
 }
 
@@ -999,7 +1039,7 @@ void sioCassette::qros_pilot_on()
     // Flush pending UART output before detaching
     SYSTEM_BUS.flushOutput();
 
-    // Detach UART2 TX from GPIO — same pattern as T2K init_rmt
+    // Detach UART2 TX from GPIO — same pattern as turbo2000_init_rmt()
     esp_rom_gpio_connect_out_signal(PIN_UART2_TX, SIG_GPIO_OUT_IDX, false, false);
 
     // Set GPIO HIGH = pilot tone (sustained mark level on SIO DATA IN)
@@ -1015,7 +1055,7 @@ void sioCassette::qros_pilot_off()
     if (!_qros_pilot_active)
         return;
 
-    // Reattach UART2 TX to GPIO — same pattern as T2K deinit_rmt
+    // Reattach UART2 TX to GPIO — same pattern as turbo2000_deinit_rmt()
     esp_rom_gpio_connect_out_signal(PIN_UART2_TX,
         uart_periph_signal[2].pins[SOC_UART_TX_PIN_IDX].signal, false, false);
 
@@ -1033,7 +1073,7 @@ size_t sioCassette::send_QROS_tape_block(size_t offset)
     uint8_t *p = hdr->chunk_type;
     bool is_turbo = (baud > 3000);
 
-    // Send embedded boot loader on first call (if CAS has no own 600 Bd boot)
+    // Send embedded boot loader on first call (if the CAS has no 600 baud boot of its own)
     if (!qros_boot_sent)
     {
         send_QROS_boot_loader();
@@ -1078,6 +1118,7 @@ size_t sioCassette::send_QROS_tape_block(size_t offset)
 
     gap = hdr->irg_length;
     len = hdr->chunk_length;
+    _record_ms = cas_data_record_ms(gap, len, baud);
     Debug_printf("QROS block %u: baud=%u len=%u gap=%u turbo=%d\n",
                  block, baud, len, gap, is_turbo);
 
@@ -1187,12 +1228,13 @@ void sioCassette::mount_turbo_loader()
     else
         return;
 
-    // Mount on D1: (slot 0) — CAS went to cassette handler so _disk is nullptr.
-    // boot_config is already false (set by fujicore_mount_disk_image_success),
-    // so the bootdisk won't interfere. Our XEX gets device_active=true and
+    // Mount on D1: (slot 0) — CAS went to cassette handler so _media is nullptr.
+    // fujicore_mount_disk_image_success() clears boot_config once this mount
+    // succeeds, so the bootdisk won't interfere. Our XEX gets device_active=true and
     // D1: responds with the loader on next boot.
     int8_t slot = 0;
-    if (theFuji->get_disk_dev(slot)->disktype() != MEDIATYPE_UNKNOWN)
+    sioDisk &disk = *SYSTEM_BUS.theFuji->diskDrive<sioDisk>(slot);
+    if (disk.mediatype() != MEDIATYPE_UNKNOWN)
     {
         Debug_printf("%s: D1: is not free for loader!\n", label);
         return;
@@ -1206,13 +1248,22 @@ void sioCassette::mount_turbo_loader()
         return;
     }
 
-    size_t fsize = fsFlash.filesize(f);
+    uint32_t fsize = 0;
+    if (fsFlash.filesize(f).to(&fsize).is_error())
+    {
+        Debug_printf("%s: %s has no usable size\n", label, xex_path);
+        fnio::fclose(f);
+        return;
+    }
 
     // Mount on free slot as XEX (PicoBoot + AUTORUN)
-    // Use mount_disk_media() instead of mount() to avoid recursive call —
-    // we are already inside sioDisk::mount() which routed CAS here.
-    DISK_DEVICE *disk = theFuji->get_disk_dev(slot);
-    disk->mount_disk_media(f, xex_path, fsize, MEDIATYPE_XEX);
+    // mount_disk_media(), not mount(): this can run inside sioDisk::mount(), which routed the CAS here.
+    if (disk.mount_disk_media(f, xex_path, fsize, MEDIATYPE_XEX, DISK_ACCESS_MODE_READ,
+                              nullptr) == MEDIATYPE_UNKNOWN)
+    {
+        fnio::fclose(f);
+        return;
+    }
 
     _turbo_loader_slot = slot;
 
@@ -1232,7 +1283,7 @@ void sioCassette::unmount_turbo_loader()
 {
     if (_turbo_loader_slot >= 0)
     {
-        DISK_DEVICE *disk = theFuji->get_disk_dev(_turbo_loader_slot);
+        FujiDiskDrive *disk = SYSTEM_BUS.theFuji->diskDrive(_turbo_loader_slot);
         disk->unmount();
         Debug_printf("T2K: Loader unmounted from D%d:\n", _turbo_loader_slot + 1);
         _turbo_loader_slot = -1;
@@ -1354,7 +1405,7 @@ void sioCassette::turbo2000_send_pulses(uint16_t half_period_us, int count)
     tx_cfg.flags.queue_nonblocking = false;
 
     // Send in batches of up to 64 symbols.
-    // With queue_depth=2, rmt_transmit blocks when queue is full,
+    // With queue_depth=4, rmt_transmit blocks when queue is full,
     // providing natural backpressure with gapless output.
     // Copy encoder copies data to RMT memory before returning,
     // so reusing the same buffer is safe.
@@ -1450,7 +1501,7 @@ void sioCassette::turbo2000_send_bytes(const uint8_t *data, size_t length)
 
     // Build symbols for multiple bytes at once.
     // Max batch = 64 symbols = 8 bytes (RMT memory block size).
-    // With queue_depth=2, rmt_transmit blocks when queue is full,
+    // With queue_depth=4, rmt_transmit blocks when queue is full,
     // so the next batch is queued while the current one is still
     // transmitting — gapless output with no explicit wait needed.
     rmt_symbol_word_t items[64];
@@ -1500,7 +1551,7 @@ size_t sioCassette::send_turbo2000_tape_block(size_t offset)
     uint8_t *p = hdr->chunk_type;
     size_t starting_offset = offset;
 
-    // Mount loader on disk slot if not yet done (e.g. after rewind)
+    // Mount loader on a disk drive if not yet done (e.g. after rewind)
     if (!t2k_boot_sent)
     {
         mount_turbo_loader();
@@ -1604,7 +1655,6 @@ size_t sioCassette::send_turbo2000_tape_block(size_t offset)
             // After silence, wait for motor ON. The T2K loader shows the
             // program name and waits for the user to press a key before
             // requesting the data block (motor OFF during this wait).
-            // Use a long timeout — user may take a while to press a key.
             if (has_pulldown() && !motor_line())
             {
                 Debug_println("T2K pwmc: waiting for motor ON (user key press)");
@@ -1613,7 +1663,7 @@ size_t sioCassette::send_turbo2000_tape_block(size_t offset)
                     fnSystem.delay(10);
                     // No timeout — wait indefinitely for user to press key.
                     // The cassette service loop won't be called during motor OFF
-                    // because we haven't returned. Check BREAK via RESET only.
+                    // because we haven't returned.
                 }
                 Debug_println("T2K pwmc: motor back ON, continuing");
             }

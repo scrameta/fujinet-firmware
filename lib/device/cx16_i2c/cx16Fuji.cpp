@@ -24,8 +24,6 @@ cx16Fuji *theFuji = &platformFuji; // global fuji device object
 
 using namespace std;
 
-//sioNetwork sioNetDevs[MAX_NETWORK_DEVICES];
-
 bool _validate_host_slot(uint8_t slot, const char *dmsg = nullptr);
 bool _validate_device_slot(uint8_t slot, const char *dmsg = nullptr);
 
@@ -109,7 +107,7 @@ void cx16Fuji::net_scan_result()
 {
     Debug_println("Fuji cmd: GET SCAN RESULT");
 
-    // Response to  FUJICMD_GET_SCAN_RESULT
+    // Response to  CMD::FUJI_GET_SCAN_RESULT
     struct
     {
         char ssid[MAX_SSID_LEN+1];
@@ -133,7 +131,7 @@ void cx16Fuji::net_get_ssid()
 {
     Debug_println("Fuji cmd: GET SSID");
 
-    // Response to  FUJICMD_GET_SSID
+    // Response to  CMD::FUJI_GET_SSID
     struct
     {
         char ssid[MAX_SSID_LEN+1];
@@ -143,7 +141,7 @@ void cx16Fuji::net_get_ssid()
     memset(&cfg, 0, sizeof(cfg));
 
     /*
-     We memcpy instead of strcpy because technically the SSID and phasephras aren't strings and aren't null terminated,
+     We memcpy instead of strcpy because technically the SSID and passphrase aren't strings and aren't null terminated,
      they're arrays of bytes officially and can contain any byte value - including a zero - at any point in the array.
      However, we're not consistent about how we treat this in the different parts of the code.
     */
@@ -163,7 +161,7 @@ void cx16Fuji::net_set_ssid()
 {
     Debug_println("Fuji cmd: SET SSID");
 
-    // Data for  FUJICMD_SET_SSID
+    // Data for  CMD::FUJI_SET_SSID
     struct
     {
         char ssid[MAX_SSID_LEN+1];
@@ -177,10 +175,6 @@ void cx16Fuji::net_set_ssid()
     else
     {
         bool save = cmdFrame.aux1 != 0;
-
-        // URL Decode SSID/PASSWORD to handle special chars (FIXME)
-        //mstr::urlDecode(cfg.ssid, sizeof(cfg.ssid));
-        //mstr::urlDecode(cfg.password, sizeof(cfg.password));
 
         Debug_printf("Connecting to net: %s password: %s\n", cfg.ssid, cfg.password);
 
@@ -239,12 +233,6 @@ void cx16Fuji::mount_host()
 // Disk Image Mount
 void cx16Fuji::disk_image_mount()
 {
-    // TAPE or CASSETTE handling: this function can also mount CAS and WAV files
-    // to the C: device. Everything stays the same here and the mounting
-    // where all the magic happens is done in the sioDisk::mount() function.
-    // This function opens the file, so cassette does not need to open the file.
-    // Cassette needs the file pointer and file size.
-
     Debug_println("Fuji cmd: MOUNT IMAGE");
 
     uint8_t deviceSlot = cmdFrame.aux1;
@@ -255,7 +243,7 @@ void cx16Fuji::disk_image_mount()
     if (options == DISK_ACCESS_MODE_WRITE)
         flag[1] = '+';
 
-    // Make sure we weren't given a bad hostSlot
+    // Make sure we weren't given a bad device or host slot
     if (!_validate_device_slot(deviceSlot))
     {
         cx16_error();
@@ -289,8 +277,8 @@ void cx16Fuji::disk_image_mount()
     // We've gotten this far, so make sure our bootable CONFIG disk is disabled
     boot_config = false;
 
-    // We need the file size for loading XEX files and for CASSETTE, so get that too
-    disk.disk_size = host.file_size(disk.fileh);
+    if (host.file_size(disk.fileh).to(&disk.disk_size).is_error())
+        disk.disk_size = 0;
 
     // And now mount it
     disk.disk_type = disk.disk_dev.mount(disk.fileh, disk.filename, disk.disk_size);
@@ -305,7 +293,7 @@ void cx16Fuji::set_boot_config()
     cx16_complete();
 }
 
-// Do SIO copy
+// Copy a file between hosts
 void cx16Fuji::copy_file()
 {
     uint8_t csBuf[256];
@@ -414,7 +402,6 @@ void cx16Fuji::copy_file()
 
     cx16_complete();
 
-    // copyEnd:
     fclose(sourceFile);
     fclose(destFile);
     free(dataBuf);
@@ -458,8 +445,8 @@ void cx16Fuji::mount_all()
             // We've gotten this far, so make sure our bootable CONFIG disk is disabled
             boot_config = false;
 
-            // We need the file size for loading XEX files and for CASSETTE, so get that too
-            disk.disk_size = host.file_size(disk.fileh);
+            if (host.file_size(disk.fileh).to(&disk.disk_size).is_error())
+                disk.disk_size = 0;
 
             // Set the host slot for high score mode
             // TODO: Refactor along with mount disk image.
@@ -499,7 +486,7 @@ char *_generate_appkey_filename(appkey *info)
  for the subsequent expected read/write command. We could've added this information as part
  of the payload in a WRITE_APPKEY command, but there was no way to do this for READ_APPKEY.
  Requiring a separate OPEN command makes both the read and write commands behave similarly
- and leaves the possibity for a more robust/general file read/write function later.
+ and leaves the possibility for a more robust/general file read/write function later.
 */
 void cx16Fuji::open_app_key()
 {
@@ -558,7 +545,7 @@ void cx16Fuji::sio_write_app_key()
 
     Debug_printf("Fuji cmd: WRITE APPKEY (keylen = %hu)\n", keylen);
 
-    // Data for  FUJICMD_WRITE_APPKEY
+    // Data for  CMD::FUJI_WRITE_APPKEY
     uint8_t value[MAX_APPKEY_LEN];
 
     uint8_t ck = bus_to_peripheral((uint8_t *)value, sizeof(value));
@@ -683,10 +670,6 @@ void cx16Fuji::disk_image_umount()
         _fnDisks[deviceSlot].disk_dev.unmount();
         _fnDisks[deviceSlot].reset();
     }
-    // Handle tape
-    // else if (deviceSlot == BASE_TAPE_SLOT)
-    // {
-    // }
     // Invalid slot
     else
     {
@@ -699,7 +682,7 @@ void cx16Fuji::disk_image_umount()
 
 // Disk Image Rotate
 /*
-  We rotate disks my changing their disk device ID's. That prevents
+  We rotate disks by changing their disk device IDs. That prevents
   us from having to unmount and re-mount devices.
 */
 void cx16Fuji::image_rotate()
@@ -728,7 +711,6 @@ void cx16Fuji::image_rotate()
         // The first slot gets the device ID of the last slot
         _sio_bus->changeDeviceId(&_fnDisks[0].disk_dev, last_id);
 
-        // Say whatever disk is in D1:
         if (Config.get_general_rotation_sounds())
         {
             for (int i = 0; i <= count; i++)
@@ -837,8 +819,7 @@ void cx16Fuji::read_directory_entry()
         int bufsize = sizeof(current_entry);
         char *filenamedest = current_entry;
 
-        // If 0x80 is set on AUX2, send back additional information
-        if (cmdFrame.aux2 & 0x80)
+        if (cmdFrame.aux2 & FUJI_DIR_FLAG_ADDITIONAL_DATA)
         {
             _set_additional_direntry_details(f, (uint8_t *)current_entry, maxlen);
             // Adjust remaining size of buffer and file path destination
@@ -850,7 +831,6 @@ void cx16Fuji::read_directory_entry()
             bufsize = maxlen;
         }
 
-        //int filelen = strlcpy(filenamedest, f->filename, bufsize);
         int filelen = util_ellipsize(f->filename, filenamedest, bufsize);
 
         // Add a slash at the end of directory entries
@@ -926,7 +906,7 @@ void cx16Fuji::get_adapter_config()
 {
     Debug_println("Fuji cmd: GET ADAPTER CONFIG");
 
-    // Response to  FUJICMD_GET_ADAPTERCONFIG
+    // Response to  CMD::FUJI_GET_ADAPTERCONFIG
     AdapterConfig cfg;
 
     memset(&cfg, 0, sizeof(cfg));
@@ -962,7 +942,7 @@ void cx16Fuji::new_disk()
         unsigned short sectorSize;
         unsigned char hostSlot;
         unsigned char deviceSlot;
-        char filename[MAX_FILENAME_LEN]; // WIll set this to MAX_FILENAME_LEN, later.
+        char filename[MAX_FILENAME_LEN];
     } newDisk;
 
     // Ask for details on the new disk to create
@@ -1136,7 +1116,7 @@ void cx16Fuji::read_device_slots()
             else
             {
                 // Just use the basename of the image, no path. The full path+filename is
-                // usually too long for the Atari to show anyway, so the image name is more important.
+                // usually too long for the computer to show anyway, so the image name is more important.
                 // Note: Basename can modify the input, so use a copy of the filename
                 filename = strdup(_fnDisks[i].filename);
                 strlcpy ( diskSlots[i].filename, basename(filename), MAX_DISPLAY_FILENAME_LEN );
@@ -1146,18 +1126,6 @@ void cx16Fuji::read_device_slots()
 
         returnsize = sizeof(disk_slot) * MAX_DISK_DEVICES;
     }
-    // Handle tape slot
-    // else if (cmdFrame.aux1 == READ_DEVICE_SLOTS_TAPE)
-    // {
-    //     // TODO: Populate this with real values
-    //     // TODO: allow read and write
-    //     // TODO: why [0] and not [8] (device 9)?
-    //     diskSlots[0].mode = 0; // Always READ
-    //     diskSlots[0].hostSlot = 0;
-    //     strlcpy(diskSlots[0].filename, "TAPETEST.CAS", MAX_DISPLAY_FILENAME_LEN);
-
-    //     returnsize = sizeof(disk_slot);
-    // }
     // Bad AUX1 value
     else
     {
@@ -1293,13 +1261,6 @@ void cx16Fuji::set_device_filename()
         _fnDisks[cmdFrame.aux1].access_mode = mode;
         _populate_config_from_slots();
     }
-    // Handle TAPE slots
-    // else if (slot == BASE_TAPE_SLOT) // TODO? currently do not use this option for CAS image filenames
-    // {
-    //     // Just save the filename until we need it mount the tape
-    //     // TODO: allow read and write options
-    //     Config.store_mount(0, host, tmp, fnConfig::mount_mode_t::MOUNTMODE_READ, fnConfig::MOUNTTYPE_TAPE);
-    // }
     // Bad slot
     else
     {
@@ -1345,7 +1306,7 @@ void cx16Fuji::enable_netstream()
 {
 }
 
-// Initializes base settings and adds our devices to the SIO bus
+// Initializes base settings
 void cx16Fuji::setup(systemBus *siobus)
 {
     // set up Fuji device
@@ -1371,139 +1332,139 @@ void cx16Fuji::process(uint32_t commanddata, uint8_t checksum)
 
     switch (cmdFrame.comnd)
     {
-    case FUJICMD_STATUS:
+    case CMD::FUJI_STATUS:
         cx16_ack();
         status();
         break;
-    case FUJICMD_RESET:
+    case CMD::FUJI_RESET:
         cx16_ack();
         reset_fujinet();
         break;
-    case FUJICMD_SCAN_NETWORKS:
+    case CMD::FUJI_SCAN_NETWORKS:
         cx16_ack();
         net_scan_networks();
         break;
-    case FUJICMD_GET_SCAN_RESULT:
+    case CMD::FUJI_GET_SCAN_RESULT:
         cx16_ack();
         net_scan_result();
         break;
-    case FUJICMD_SET_SSID:
+    case CMD::FUJI_SET_SSID:
         cx16_ack();
         net_set_ssid();
         break;
-    case FUJICMD_GET_SSID:
+    case CMD::FUJI_GET_SSID:
         cx16_ack();
         net_get_ssid();
         break;
-    case FUJICMD_GET_WIFISTATUS:
+    case CMD::FUJI_GET_WIFISTATUS:
         cx16_ack();
         net_get_wifi_status();
         break;
-    case FUJICMD_MOUNT_HOST:
+    case CMD::FUJI_MOUNT_HOST:
         cx16_ack();
         mount_host();
         break;
-    case FUJICMD_MOUNT_IMAGE:
+    case CMD::FUJI_MOUNT_IMAGE:
         cx16_ack();
         disk_image_mount();
         break;
-    case FUJICMD_OPEN_DIRECTORY:
+    case CMD::FUJI_OPEN_DIRECTORY:
         cx16_ack();
         open_directory();
         break;
-    case FUJICMD_READ_DIR_ENTRY:
+    case CMD::FUJI_READ_DIR_ENTRY:
         cx16_ack();
         read_directory_entry();
         break;
-    case FUJICMD_CLOSE_DIRECTORY:
+    case CMD::FUJI_CLOSE_DIRECTORY:
         cx16_ack();
         close_directory();
         break;
-    case FUJICMD_GET_DIRECTORY_POSITION:
+    case CMD::FUJI_GET_DIRECTORY_POSITION:
         cx16_ack();
         get_directory_position();
         break;
-    case FUJICMD_SET_DIRECTORY_POSITION:
+    case CMD::FUJI_SET_DIRECTORY_POSITION:
         cx16_ack();
         set_directory_position();
         break;
-    case FUJICMD_READ_HOST_SLOTS:
+    case CMD::FUJI_READ_HOST_SLOTS:
         cx16_ack();
         read_host_slots();
         break;
-    case FUJICMD_WRITE_HOST_SLOTS:
+    case CMD::FUJI_WRITE_HOST_SLOTS:
         cx16_ack();
         write_host_slots();
         break;
-    case FUJICMD_READ_DEVICE_SLOTS:
+    case CMD::FUJI_READ_DEVICE_SLOTS:
         cx16_ack();
         read_device_slots();
         break;
-    case FUJICMD_WRITE_DEVICE_SLOTS:
+    case CMD::FUJI_WRITE_DEVICE_SLOTS:
         cx16_ack();
         write_device_slots();
         break;
-    case FUJICMD_GET_WIFI_ENABLED:
+    case CMD::FUJI_GET_WIFI_ENABLED:
         cx16_ack();
         net_get_wifi_enabled();
         break;
-    case FUJICMD_UNMOUNT_IMAGE:
+    case CMD::FUJI_UNMOUNT_IMAGE:
         cx16_ack();
         disk_image_umount();
         break;
-    case FUJICMD_GET_ADAPTERCONFIG:
+    case CMD::FUJI_GET_ADAPTERCONFIG:
         cx16_ack();
         get_adapter_config();
         break;
-    case FUJICMD_NEW_DISK:
+    case CMD::FUJI_NEW_DISK:
         cx16_ack();
         new_disk();
         break;
-    case FUJICMD_SET_DEVICE_FULLPATH:
+    case CMD::FUJI_SET_DEVICE_FULLPATH:
         cx16_ack();
         set_device_filename();
         break;
-    case FUJICMD_SET_HOST_PREFIX:
+    case CMD::FUJI_SET_HOST_PREFIX:
         cx16_ack();
         set_host_prefix();
         break;
-    case FUJICMD_GET_HOST_PREFIX:
+    case CMD::FUJI_GET_HOST_PREFIX:
         cx16_ack();
         get_host_prefix();
         break;
-    case FUJICMD_WRITE_APPKEY:
+    case CMD::FUJI_WRITE_APPKEY:
         cx16_ack();
         sio_write_app_key();
         break;
-    case FUJICMD_READ_APPKEY:
+    case CMD::FUJI_READ_APPKEY:
         cx16_ack();
         read_app_key();
         break;
-    case FUJICMD_OPEN_APPKEY:
+    case CMD::FUJI_OPEN_APPKEY:
         cx16_ack();
         open_app_key();
         break;
-    case FUJICMD_CLOSE_APPKEY:
+    case CMD::FUJI_CLOSE_APPKEY:
         cx16_ack();
         close_app_key();
         break;
-    case FUJICMD_GET_DEVICE_FULLPATH:
+    case CMD::FUJI_GET_DEVICE_FULLPATH:
         cx16_ack();
         get_device_filename();
         break;
-    case FUJICMD_CONFIG_BOOT:
+    case CMD::FUJI_CONFIG_BOOT:
         cx16_ack();
         set_boot_config();
         break;
-    case FUJICMD_COPY_FILE:
+    case CMD::FUJI_COPY_FILE:
         cx16_ack();
         copy_file();
         break;
-    case FUJICMD_MOUNT_ALL:
+    case CMD::FUJI_MOUNT_ALL:
         cx16_ack();
         mount_all();
         break;
-    case FUJICMD_SET_BOOT_MODE:
+    case CMD::FUJI_SET_BOOT_MODE:
         cx16_ack();
         set_boot_mode();
         break;

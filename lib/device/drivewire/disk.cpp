@@ -2,10 +2,13 @@
 
 #include "disk.h"
 
+#include <algorithm>
 #include <cstring>
+#include <string>
 
 #include "../../include/debug.h"
 
+#include "bus.h"
 #include "fujiDevice.h"
 #include "utils.h"
 
@@ -14,128 +17,80 @@ drivewireDisk::drivewireDisk()
     device_active = false;
 }
 
-// Destructor
 drivewireDisk::~drivewireDisk()
 {
+    unmount();
 }
 
-mediatype_t drivewireDisk::mount(fnFile *f, const char *filename, uint32_t disksize,
-                                 disk_access_flags_t access_mode, mediatype_t disk_type)
+error_is_true drivewireDisk::mount(fnFile *fileh, const char *filename, uint32_t /*disksize*/,
+                                   disk_access_flags_t access_mode, fujiHost *host)
 {
-    mediatype_t mt = MEDIATYPE_UNKNOWN;
-
     Debug_printf("DW disk MOUNT %s\n", filename);
 
-    // Destroy any existing MediaType
-    if (_media != nullptr)
-    {
-        delete _media;
-        _media = nullptr;
-    }
+    unmount();
 
-    // Determine MediaType based on filename extension
-    if (disk_type == MEDIATYPE_UNKNOWN && filename != nullptr)
-        disk_type = MediaType::discover_mediatype(filename);
+    std::string path = filename != nullptr ? filename : "";
+    bool readOnly = !(access_mode & DISK_ACCESS_MODE_WRITE);
+    _media = Formats::open<BlockMedia>(path, fileh, host, readOnly);
+    if (!_media)
+        RETURN_ERROR_AS_TRUE();
 
-    switch (disk_type)
-    {
-    case MEDIATYPE_DSK:
-        _media = new MediaTypeDSK();
-        break;
-    case MEDIATYPE_MRM:
-        _media = new MediaTypeMRM();
-        break;
-    case MEDIATYPE_VDK:
-        _media = new MediaTypeVDK();
-        break;
-    case MEDIATYPE_ROM:
-        _media = new MediaTypeROM();
-        break;
-    default:
-        device_active = false;
-        break;
-    }
-
-    if (_media)
-    {
-        strcpy(_media->_disk_filename,filename);
-        _media->_media_read_only = !(access_mode & DISK_ACCESS_MODE_WRITE);
-        mt = _media->mount(f, disksize);
-        if (mt == MEDIATYPE_UNKNOWN)
-        {
-            delete _media;
-            _media = nullptr;
-            device_active = false;
-        }
-        else
-        {
-            device_active = true;
-        }
-    }
-
-    return mt;
+    _status = DISK_STATUS_OK;
+    device_active = true;
+    RETURN_SUCCESS_AS_FALSE();
 }
 
 void drivewireDisk::unmount()
 {
-}
+    Debug_print("DW disk UNMOUNT\n");
 
-void drivewireDisk::set_media_host(fujiHost *host)
-{
     if (_media)
-        _media->_media_host = host;
-}
-
-error_is_true drivewireDisk::read(uint32_t lsn, uint8_t *buf)
-{
-    bool r = _media->read(lsn,0);
-    // copy data to destination buffer, if provided
-    if (buf)
     {
-        memcpy(buf, _media->_media_blockbuff, MEDIA_BLOCK_SIZE);
+        _media->close();
+        _media.reset();
     }
-    RETURN_ERROR_IF(r);
+    device_active = false;
 }
 
-error_is_true drivewireDisk::write(uint32_t lsn, uint8_t *buf)
+error_is_true drivewireDisk::read(uint32_t sector, ByteBuffer &data)
 {
-    if (!buf)
+    if (!isMounted())
+        RETURN_ERROR_AS_TRUE();
+
+    // A block the media doesn't have is reported to the CoCo as EOF.
+    if (_media->blockSize(sector) == 0)
     {
-        Debug_printv("BUFFER is NULL, IGNORED.");
+        _status = DISK_STATUS_EOF;
         RETURN_ERROR_AS_TRUE();
     }
+    _status = DISK_STATUS_OK;
 
-    memcpy(_media->_media_blockbuff,buf,MEDIA_BLOCK_SIZE);
-    bool r = _media->write(lsn,0);
-
-    RETURN_ERROR_IF(r);
+    return _media->readBlock(sector, data);
 }
 
-void drivewireDisk::get_media_buffer(uint8_t **p_buffer, uint16_t *p_blk_size)
+error_is_true drivewireDisk::write(uint32_t sector, const ByteBuffer &data)
 {
-    if (_media)
+    if (!isMounted())
+        RETURN_ERROR_AS_TRUE();
+
+    if (_media->blockSize(sector) == 0 || _media->writeBlock(sector, data).is_error())
     {
-        // query media for block buffer and block size
-        _media->get_block_buffer(p_buffer, p_blk_size);
+        _status = DISK_STATUS_EOF;
+        RETURN_ERROR_AS_TRUE();
     }
-    else
-    {
-        *p_buffer = nullptr;
-        *p_blk_size = 0;
-    }
+    _status = DISK_STATUS_OK;
+    RETURN_SUCCESS_AS_FALSE();
 }
 
 uint8_t drivewireDisk::get_media_status()
 {
-    if (!_media)
-        return 3; // ? NO MEDIA
-    return _media->status();
+    return isMounted() ? _status : DISK_STATUS_NO_MEDIA;
 }
 
-success_is_true drivewireDisk::write_blank(fnFile *f, uint8_t numDisks)
+success_is_true drivewireDisk::write_blank(fnFile *f, const NewDiskRequest &req)
 {
     uint8_t b[512];
-    size_t n = numDisks * 315;
+    size_t n = req.numDisks * 315;
 
     Debug_printf("write_blank num_disks: %u\n", n);
 

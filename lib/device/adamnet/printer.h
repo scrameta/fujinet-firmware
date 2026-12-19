@@ -24,26 +24,26 @@ class adamPrinter : public virtualDevice
 protected:
     // SIO THINGS
 #ifdef ESP_PLATFORM
-    TaskHandle_t thPrinter;
+    // FreeRTOS leaves the handle untouched on a failed create, so this must not
+    // start out indeterminate - the destructor tests it before vTaskDelete.
+    TaskHandle_t thPrinter = nullptr;
 #endif /* ESP_PLATFORM */
 
     uint8_t _buffer[16];
 
     void sio_write(uint8_t aux1, uint8_t aux2);
 
-    /*** The five stages of AdamNet protocol ***/
-    void adamnet_control_status() override;
     void adamnet_control_send(const FujiAdamPacket &packet) override;
     void adamnet_control_ready() override;
-    void adamnet_control_receive() override {}
-    void adamnet_control_clr() override {}
+
+    AdamNetStatus deviceStatus() override;
 
     void shutdown() override;
 
     printer_emu *_pptr = nullptr;
     FileSystem *_storage = nullptr;
 
-    time_t _last_ms;
+    time_t _last_ms = 0;
     uint8_t _lastaux1;
     uint8_t _lastaux2;
 

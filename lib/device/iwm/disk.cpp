@@ -6,13 +6,16 @@
 #include "disk.h"
 
 #include "fnSystem.h"
-// #include "fnFsTNFS.h"
-// #include "fnFsSD.h"
 #include "fsFlash.h"
 #include "iwm/iwmFuji.h"
 
+// The largest 3.5" disk; anything bigger is reported as a hard disk.
+constexpr uint32_t BLOCKS_800K = 1600;
+
 iwmDisk::~iwmDisk()
 {
+  if (_media != nullptr)
+    _media->close();
 }
 
 // Status Info byte
@@ -29,45 +32,18 @@ uint8_t iwmDisk::create_status()
   uint8_t status = 0b11101000;
   status = (device_active) ? (status |   STATCODE_DEVICE_ONLINE) :
                              (status & ~(STATCODE_DEVICE_ONLINE));
-  if (readonly)               status |=  STATCODE_WRITE_PROTECT;
-  if (_disk != nullptr)       status |=  (1 << 4);
+  if (isReadOnly())            status |=  STATCODE_WRITE_PROTECT;
+  if (_media != nullptr)       status |=  (1 << 4);
 
   return status;
 }
 
-std::vector<uint8_t> iwmDisk::create_blocksize(bool is_32_bits)
-{
-  std::vector<uint8_t> block_size;
-  block_size.reserve(is_32_bits ? 4 : 3); // Reserve space for either 3 or 4 bytes
-
-  if (_disk != nullptr)
-  {
-    block_size.push_back(static_cast<uint8_t>(_disk->num_blocks & 0xff));
-    block_size.push_back(static_cast<uint8_t>((_disk->num_blocks >> 8) & 0xff));
-    block_size.push_back(static_cast<uint8_t>((_disk->num_blocks >> 16) & 0xff));
-
-    if (is_32_bits)
-    {
-        block_size.push_back(static_cast<uint8_t>((_disk->num_blocks >> 24) & 0xff));
-    }
-
-    Debug_printf("\r\nDIB number of blocks %lu\r\n", _disk->num_blocks);
-  }
-  else
-  {
-    // set vector all zeros of correct size
-    block_size.resize(is_32_bits ? 4 : 3, 0);
-  }
-
-  return block_size;
-}
-
 uint8_t iwmDisk::smartport_device_type()
 {
-  if (_disk == nullptr)
+  if (_media == nullptr)
     return prevtype; //report the last assigned type when offline.
 
-  if (_disk->num_blocks < 1601) {
+  if (spMedia().blockCount() <= BLOCKS_800K) {
     prevtype = SP_TYPE_BYTE_35DISK;
     return SP_TYPE_BYTE_35DISK; // Floppy disk
   }
@@ -77,24 +53,13 @@ uint8_t iwmDisk::smartport_device_type()
   }
 }
 
-uint8_t iwmDisk::smartport_device_subtype()
-{
-  if (_disk == nullptr)
-    return SP_SUBTYPE_BYTE_SWITCHED;
-
-  if (_disk->num_blocks < 1601)
-    return SP_SUBTYPE_BYTE_SWITCHED; // Floppy disk
-  else
-    return SP_SUBTYPE_BYTE_SWITCHED; // Hard Disk
-}
-
 iwm_device_status_block_t iwmDisk::create_status_reply_packet()
 {
   iwm_device_status_block_t status;
 
   status.code = create_status();
-  if (_disk != nullptr)
-    status.block_size = _disk->num_blocks;
+  if (_media != nullptr)
+    status.block_size = spMedia().blockCount();
   return status;
 }
 
@@ -103,12 +68,12 @@ iwm_device_info_block_t iwmDisk::create_dib_reply_packet()
   iwm_device_info_block_t dib;
 
   dib.dev_status = create_status_reply_packet();
-  std::string name = "FUJINET_DISK_" + std::to_string(disk_num);
+  std::string name = "FUJINET_DISK_" + std::string(1, disk_num);
   dib.name_len = std::min(name.size(), sizeof(dib.name));
   std::memcpy(dib.name, name.data(), dib.name_len);
 
   dib.type = smartport_device_type();
-  dib.subtype = smartport_device_subtype();
+  dib.subtype = SP_SUBTYPE_BYTE_SWITCHED;
   dib.version = 0x0f01;
 
   return dib;
@@ -125,7 +90,7 @@ void iwmDisk::iwm_ctrl(const iwm_decoded_cmd_t &cmd)
     Debug_printf("Handling Eject command\r\n");
     unmount();
     switched = false; //force switched = false when ejected from host.
-    platformFuji.handle_ctl_eject(_devnum);
+    SYSTEM_BUS.platformFuji->handle_ctl_eject(id());
     break;
   default:
     SYSTEM_BUS.transaction_error(SP_ERR::BADCTL);
@@ -135,12 +100,10 @@ void iwmDisk::iwm_ctrl(const iwm_decoded_cmd_t &cmd)
 
 void iwmDisk::iwm_readblock(const iwm_decoded_cmd_t &cmd)
 {
-  uint16_t sdstato;
-
   Debug_printf("\r\nDrive %02x ", id());
 
   Debug_printf(" Read block %06lx\r\n", cmd.frame.block_rw.num);
-  if (!(_disk != nullptr))
+  if (!(_media != nullptr))
   {
     Debug_printf(" - ERROR - No image mounted");
     SYSTEM_BUS.transaction_error(SP_ERR::OFFLINE);
@@ -160,16 +123,14 @@ void iwmDisk::iwm_readblock(const iwm_decoded_cmd_t &cmd)
   Debug_printf("iwm_readblock NORMAL READ\r\n");
   switched = false; //if we made it here it's ok to reset switched
 
-  sdstato = BLOCK_DATA_LEN;
-  ByteBuffer buffer(sdstato);
-  if (_disk->read(cmd.frame.block_rw.num, &sdstato, buffer.data()))
+  ByteBuffer buffer;
+  if (spMedia().readBlock(cmd.frame.block_rw.num, buffer).is_error())
   {
-    Debug_printf("\r\nFile Seek or Read err: %d bytes", sdstato);
+    Debug_printf("\r\nFile Seek or Read err");
     SYSTEM_BUS.transaction_error(SP_ERR::IOERROR);
     return; // todo - true or false?
   }
 
-  // send_data_packet();
   Debug_printf("\r\nsending block packet ...");
   SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
   SYSTEM_BUS.transaction_send(buffer);
@@ -187,8 +148,8 @@ void iwmDisk::iwm_writeblock(const iwm_decoded_cmd_t &cmd)
     SYSTEM_BUS.transaction_error(SP_ERR::OFFLINE);
     return;
   }
-  if(switched && readonly) {
-    Debug_printf("iwm_writeblock while readonly and disk switched\r\n");
+  if(switched && isReadOnly()) {
+    Debug_printf("iwm_writeblock while write-protected and disk switched\r\n");
     SYSTEM_BUS.transaction_error(SP_ERR::NOWRITE);
     switched = false;
     return;
@@ -199,25 +160,22 @@ void iwmDisk::iwm_writeblock(const iwm_decoded_cmd_t &cmd)
     switched = false;
     return;
   }
-  if(readonly) {
-    Debug_printf("\r\niwm_writeblock tried to write while readonly = true!");
+  if(isReadOnly()) {
+    Debug_printf("\r\niwm_writeblock tried to write to a write-protected disk!");
     SYSTEM_BUS.transaction_error(SP_ERR::NOWRITE);
     return;
   }
 
-  uint16_t sdstato = BLOCK_DATA_LEN;
-  ByteBuffer buffer(sdstato, 0);
+  ByteBuffer buffer(BLOCK_DATA_LEN, 0);
   SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
-  SYSTEM_BUS.transaction_get(buffer.data(), buffer.size());
-  _disk->write(cmd.frame.block_rw.num, &sdstato, buffer.data());
-
-  if (sdstato != BLOCK_DATA_LEN)
+  if (SYSTEM_BUS.transaction_get(buffer.data(), buffer.size()).is_error()) {
+    SYSTEM_BUS.transaction_error(SP_ERR::NOWRITE);
+    return;
+  }
+  if (spMedia().writeBlock(cmd.frame.block_rw.num, buffer).is_error())
   {
-    Debug_printf("\r\nFile Write err: %d bytes", sdstato);
-    if (sdstato == 0)
-      SYSTEM_BUS.transaction_error(SP_ERR::NOWRITE); // write protected todo: we should probably have a read-only flag that gets set and tested up top
-    else
-      SYSTEM_BUS.transaction_error(SP_ERR::IOERROR);
+    Debug_printf("\r\nFile Write err");
+    SYSTEM_BUS.transaction_error(SP_ERR::IOERROR);
     return;
   }
 
@@ -230,106 +188,45 @@ void iwmDisk::iwm_format(const iwm_decoded_cmd_t &cmd)
   SYSTEM_BUS.transaction_success();
 }
 
-void iwmDisk::shutdown()
-{
-}
-
 iwmDisk::iwmDisk()
 {
   Debug_printf("iwmDisk::iwmDisk()\n");
-  // init();
 }
 
-mediatype_t iwmDisk::mount(fnFile *f, const char *filename, uint32_t disksize,
-                           disk_access_flags_t access_mode, mediatype_t disk_type)
+error_is_true iwmDisk::mount(fnFile *fileh, const char *filename, uint32_t /*disksize*/,
+                             disk_access_flags_t access_mode, fujiHost *host)
 {
   Debug_printf("disk MOUNT %s\n", filename);
 
-  // Destroy any existing MediaType
-  if (_disk != nullptr)
+  unmount();
+
+  // Apple2MG, not BlockMedia, for its high-score blocks
+  auto image = Formats::open<Apple2MG>(filename, fileh, host,
+                                       !(access_mode & DISK_ACCESS_MODE_WRITE));
+  if (image == nullptr)
   {
-    /* We need  first eject the current disk image */
-    unmount();
-    switched = true; //set disk switched only if we are mounting over an existing image.
+    device_active = false;
+    isConfigDevice = false;
+    RETURN_ERROR_AS_TRUE();
   }
 
-  // Determine MediaType based on filename extension
-  if (disk_type == MEDIATYPE_UNKNOWN && filename != nullptr) {
-      disk_type = MediaType::discover_mediatype(filename);
-  }
+  _media = std::move(image);
+  device_active = true; //change status only after we are mounted
+  isConfigDevice = false;
 
-  if (disk_type == MEDIATYPE_DSK) {
-      // determine DO or PO based on file contents
-      disk_type = MediaType::discover_dsk_mediatype(f, disksize);
-  }
-
-  mount_file(f, disksize, disk_type);
-
-  if (disk_type == MEDIATYPE_UNKNOWN) {
-      Debug_printf("\r\nMedia Type UNKNOWN - no mount in disk.cpp");
-      device_active = false;
-      is_config_device = false;
-  }
-  else if (_disk && strlen(_disk->_disk_filename))
-      strcpy(_disk->_disk_filename, filename);
-
-    if (access_mode & DISK_ACCESS_MODE_WRITE)
-    {
-        Debug_printv("Setting disk to read/write");
-        readonly = false;
-    }
-
-  return disk_type;
-}
-
-mediatype_t iwmDisk::mount_file(fnFile *f, uint32_t disksize, mediatype_t disk_type)
-{
-  switch (disk_type)
-    {
-    case MEDIATYPE_DO:
-      Debug_printf("\r\nMedia Type DO");
-      _disk = new MediaTypeDO();
-      break;
-    case MEDIATYPE_PO:
-      Debug_printf("\r\nMedia Type PO");
-      _disk = new MediaTypePO();
-      break;
-    default:
-      Debug_printf("\r\nUnsupported Media Type for SmartPort");
-      disk_type = MEDIATYPE_UNKNOWN;
-      break;
-    }
-
-  if (disk_type != MEDIATYPE_UNKNOWN) {
-    _disk->_mediatype = disk_type;
-    disk_type = _disk->mount(f, disksize);
-  }
-
-  if (disk_type != MEDIATYPE_UNKNOWN) {
-    // firmware needs to believe a high score enabled disk is
-    // not write-protected. Otherwise it will skip write process
-    if (_disk->high_score_enabled)
-      readonly = false;
-
-    device_active = true; //change status only after we are mounted
-    is_config_device = false;
-  }
-
-  return disk_type;
+  RETURN_SUCCESS_AS_FALSE();
 }
 
 void iwmDisk::unmount()
 {
-    if (_disk != nullptr)
+    if (_media != nullptr)
     {
-        _disk->unmount();
-        delete _disk;
-        _disk = nullptr;
+        std::unique_ptr<DiskDriveMedia> media = std::move(_media);
         if (device_active)
             switched = true;
         device_active = false;
-        is_config_device = false;
-        readonly = true;
+        media->close();
+        isConfigDevice = false;
         Debug_printf("Disk UNMOUNTED!!!!\r\n");
     }
 }
@@ -341,6 +238,7 @@ void iwmDisk::unmount()
  * ---------------------------------------------------------------------- */
 
 #define PRODOS_BLOCK_SIZE       512u    /* bytes per block                   */
+#define PRODOS_MIN_BLOCKS       280u    /* a 140K disk                       */
 
 #define VOL_DIR_KEY_BLOCK       2u      /* first block of volume directory   */
 #define VOL_DIR_NUM_BLOCKS      4u      /* volume directory spans 4 blocks   */
@@ -412,7 +310,6 @@ error_is_true iwmDisk::prodos_write_boot_block(fnFile *f)
   if (!sf)
   {
     Debug_printf("Could not open /prodos_boot_block.bin. Aborting.\n");
-    fclose(sf);
     RETURN_ERROR_AS_TRUE();
   }
 
@@ -467,20 +364,20 @@ error_is_true iwmDisk::prodos_write_directory_sectors(fnFile *f, uint16_t numBlo
     memset(block,0,sizeof(block));
 
     /* block link pointers */
-    if (b > VOL_DIR_KEY_BLOCK) 
+    if (b > VOL_DIR_KEY_BLOCK)
     {
       block[0] = (unsigned char)((b - 1u) & 0xFFu);
       block[1] = (unsigned char)((b - 1u) >> 8);
     }
-    
-    if (b < VOL_DIR_KEY_BLOCK + VOL_DIR_NUM_BLOCKS - 1u) 
+
+    if (b < VOL_DIR_KEY_BLOCK + VOL_DIR_NUM_BLOCKS - 1u)
     {
       block[2] = (unsigned char)((b + 1u) & 0xFFu);
       block[3] = (unsigned char)((b + 1u) >> 8);
     }
 
     /* Volume Directory Header – key block only */
-    if (b == VOL_DIR_KEY_BLOCK) 
+    if (b == VOL_DIR_KEY_BLOCK)
     {
       unsigned char *h = &block[4];   /* h[N] = entry offset +N */
 
@@ -579,14 +476,15 @@ error_is_true iwmDisk::prodos_write_bitmap(fnFile *f, uint16_t numBlocks)
  * @brief write data blocks for a ProDOS volume
  * @param f file to write to
  * @param numBlocks total number of blocks on the volume
+ * @param volume_start file offset of block 0, past any 2MG header
  * @verbose Uses a sparse write.
  * @return true if error, false if success
  */
-error_is_true iwmDisk::prodos_write_data_blocks(fnFile *f, uint16_t numBlocks)
+error_is_true iwmDisk::prodos_write_data_blocks(fnFile *f, uint16_t numBlocks, long volume_start)
 {
   unsigned char buf[PRODOS_BLOCK_SIZE];
-  unsigned long offset = (numBlocks - 1) * PRODOS_BLOCK_SIZE;
-  
+  unsigned long offset = volume_start + (numBlocks - 1) * PRODOS_BLOCK_SIZE;
+
   memset(&buf,0,sizeof(buf));
 
   fnio::fseek(f,offset,SEEK_SET);
@@ -615,11 +513,12 @@ static const char *prodos_generate_temp_name()
 }
 
 /**
- * Used for writing ProDOS images which exist in multiples of
- * 512 byte blocks.
+ * Writes a blank DOS 3.3 image, or a ProDOS one of numBlocks 512-byte blocks.
  */
-error_is_true iwmDisk::write_blank(fnFile *f, uint16_t numBlocks, uint8_t blank_header_type)
+error_is_true iwmDisk::write_blank(fnFile *f, const NewDiskRequest &req)
 {
+  uint16_t numBlocks = req.numBlocks;
+  uint8_t blank_header_type = req.headerType;
   unsigned char buf[512];
 
   memset(&buf,0,sizeof(buf));
@@ -630,19 +529,13 @@ error_is_true iwmDisk::write_blank(fnFile *f, uint16_t numBlocks, uint8_t blank_
     if (!sf)
     {
       Debug_printf("Could not open /blank.do. Aborting.\n");
-      fclose(sf);
       RETURN_ERROR_AS_TRUE();
     }
 
-    while (!feof(sf))
+    size_t count;
+    while ((count = fread(buf,sizeof(unsigned char),sizeof(buf),sf)) > 0)
     {
-      if (fread(buf,sizeof(unsigned char),sizeof(buf),sf) != sizeof(buf))
-      {
-        Debug_printf("Short read of blank.do, aborting.\n");
-        fclose(sf);
-        RETURN_ERROR_AS_TRUE();
-      }
-      if (fnio::fwrite(buf,sizeof(unsigned char),sizeof(buf),f) != sizeof(buf))
+      if (fnio::fwrite(buf,sizeof(unsigned char),count,f) != count)
       {
         Debug_printf("Short write to destination image. Aborting.\n");
         fclose(sf);
@@ -650,49 +543,39 @@ error_is_true iwmDisk::write_blank(fnFile *f, uint16_t numBlocks, uint8_t blank_
       }
     }
 
+    bool read_failed = ferror(sf);
     fclose(sf);
+    if (read_failed)
+    {
+      Debug_printf("Could not read /blank.do. Aborting.\n");
+      RETURN_ERROR_AS_TRUE();
+    }
     Debug_printf("Creation of new DOS 3.3 disk successful.\n");
     RETURN_SUCCESS_AS_FALSE();
   }
 
+  // Nothing smaller than a 140K disk is a ProDOS disk, and a ProDOS volume holds
+  // at most 65535 blocks.
+  if (req.numBlocks < PRODOS_MIN_BLOCKS || req.numBlocks > UINT16_MAX)
+    RETURN_ERROR_AS_TRUE();
+
   if (blank_header_type == 1) // 2MG
   {
-    // Quickly construct and write 2MG header
-
-    struct _2mg_header
-    {
-      unsigned char id[4] = {'2','I','M','G'};
-      unsigned char creator[4] = {'F','U','J','I'};
-      unsigned short header_size = 0x40; // 64 bytes
-      unsigned short version = 0x01;
-      unsigned long format = 0x01; // Prodos order
-      unsigned long flags = 0x00;
-      unsigned long numBlocks = 0;
-      unsigned long offset = 0x40UL; // Offset to disk data
-      unsigned long len = (numBlocks * 512);
-      unsigned long commentOffset = 0UL; // no comment.
-      unsigned long commentLen = 0UL; // no comment.
-      unsigned long creatorDataOffset = 0UL; // No creator data
-      unsigned long creatorDataLen = 0UL; // No creator data
-      unsigned char reserved[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-    } header;
-
     Debug_printf("Writing 2MG Header\n");
-
-    header.numBlocks = numBlocks;
-    
-    fnio::fwrite(&header,sizeof(header),1,f);
+    if (Apple2MG::write2MGHeader(f, numBlocks).is_error())
+      RETURN_ERROR_AS_TRUE();
   }
 
-  if (prodos_write_boot_block(f))
+  long volume_start = fnio::ftell(f); // past any 2MG header
+  if (prodos_write_boot_block(f).is_error())
     RETURN_ERROR_AS_TRUE();
-  if (prodos_write_sos_block(f))
+  if (prodos_write_sos_block(f).is_error())
     RETURN_ERROR_AS_TRUE();
-  if (prodos_write_directory_sectors(f, numBlocks, prodos_generate_temp_name()))
+  if (prodos_write_directory_sectors(f, numBlocks, prodos_generate_temp_name()).is_error())
     RETURN_ERROR_AS_TRUE();
-  if (prodos_write_bitmap(f, numBlocks))
+  if (prodos_write_bitmap(f, numBlocks).is_error())
     RETURN_ERROR_AS_TRUE();
-  if (prodos_write_data_blocks(f, numBlocks))
+  if (prodos_write_data_blocks(f, numBlocks, volume_start).is_error())
     RETURN_ERROR_AS_TRUE();
 
   Debug_printf("Creation of new ProDOS disk successful.\n");
@@ -702,12 +585,6 @@ error_is_true iwmDisk::write_blank(fnFile *f, uint16_t numBlocks, uint8_t blank_
 
 // End of ProDOS image creation functions.
 
-/* void iwmDisk::startup_hack()
-{
-  // Debug_printf("\r\n Disk startup hack");
-  // init();
-}
- */
 #endif /* BUILD_APPLE */
 
 /*

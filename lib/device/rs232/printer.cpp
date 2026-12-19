@@ -24,14 +24,14 @@
 #include "atari_xdm121.h"
 #include "okimate_10.h"
 #include "png_printer.h"
+#include "heathkit_h25.h"
 
-
-
-#define RS232_PRINTERCMD_PUT 0x50
-#define RS232_PRINTERCMD_WRITE 0x57
-#define RS232_PRINTERCMD_STATUS 0x53
+#include <string_view>
 
 constexpr const char * const rs232Printer::printer_model_str[PRINTER_INVALID];
+
+static_assert(std::string_view(heathkitH25::MODEL_NAME) ==
+              rs232Printer::printer_model_str[rs232Printer::PRINTER_HEATHKIT_H25]);
 
 rs232Printer::~rs232Printer()
 {
@@ -58,13 +58,12 @@ void rs232Printer::rs232_write(const std::optional<ByteBuffer>& data)
 }
 
 /**
- * Print from CP/M, which is one character...at...a...time...
+ * Print from CP/M, collected into records by the printer emulator.
  */
 void rs232Printer::print_from_cpm(uint8_t c)
 {
     _last_ms = fnSystem.millis();
-    _pptr->provideBuffer()[0] = c;
-    _pptr->process(1, 0, 0);
+    _pptr->cpm_putc(c);
 }
 
 // Status
@@ -171,6 +170,9 @@ void rs232Printer::set_printer_type(rs232Printer::printer_type printer_type)
     case PRINTER_HTML_ATASCII:
         _pptr = new htmlPrinter(HTML_ATASCII);
         break;
+    case PRINTER_HEATHKIT_H25:
+        _pptr = new heathkitH25;
+        break;
     default:
         _pptr = new filePrinter;
         _ptype = PRINTER_FILE_TRIM;
@@ -198,29 +200,9 @@ void rs232Printer::shutdown()
 */
 rs232Printer::printer_type rs232Printer::match_modelname(const std::string &model_name)
 {
-    const char *models[PRINTER_INVALID] =
-        {
-            "file printer (RAW)",
-            "file printer (TRIM)",
-            "file printer (ASCII)",
-            "Atari 820",
-            "Atari 822",
-            "Atari 825",
-            "Atari 1020",
-            "Atari 1025",
-            "Atari 1027",
-            "Atari 1029",
-            "Atari XMM801",
-            "Atari XDM121",
-            "Epson 80",
-            "Epson PrintShop",
-            "Okimate 10",
-            "GRANTIC",
-            "HTML printer",
-            "HTML ATASCII printer"};
     int i;
     for (i = 0; i < PRINTER_INVALID; i++)
-        if (model_name.compare(models[i]) == 0)
+        if (model_name.compare(printer_model_str[i]) == 0)
             break;
 
     return (printer_type)i;
@@ -237,13 +219,13 @@ void rs232Printer::rs232_process(const FujiBusPacket &packet)
     {
         switch (packet.command())
         {
-        case RS232_PRINTERCMD_PUT: // Needed by A822 for graphics mode printing
-        case RS232_PRINTERCMD_WRITE:
+        case CMD::PRINTER_PUT: // Needed by A822 for graphics mode printing
+        case CMD::PRINTER_WRITE:
             _last_ms = fnSystem.millis();
             SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
             rs232_write(packet.data());
             break;
-        case RS232_PRINTERCMD_STATUS:
+        case CMD::PRINTER_STATUS:
             if (packet.paramCount() < 1) {
                 Debug_printv("Insufficient status paramaters: %d", packet.paramCount());
                 SYSTEM_BUS.transaction_error();

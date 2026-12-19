@@ -13,7 +13,7 @@
 
 #include "peoples_url_parser.h"
 
-#include <dirent.h>
+#include "compat_dirent.h"
 #include <string.h>
 
 #define _filesystem fnSDFAT
@@ -27,16 +27,16 @@ class SDFileSystem: public MFileSystem
 {
 private:
     MFile* getFile(std::string path) override {
-        auto url = PeoplesUrlParser::parseURL( path );
+        PeoplesUrlParser url( path );
 
         std::string basepath = _filesystem.basepath();
         basepath += std::string("/");
         //Debug_printv("basepath[%s] url.path[%s]", basepath.c_str(), url.path.c_str());
 
-        return new FlashMFile( url->path );
+        return new FlashMFile( url.path );
     }
 
-    bool handles(std::string name) {
+    bool handles(std::string name) override {
         std::string pattern = "sd:";
         return mstr::equals(name, pattern, false);
     }

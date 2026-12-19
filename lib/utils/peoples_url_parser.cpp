@@ -19,6 +19,7 @@
 
 #include "peoples_url_parser.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <sstream>
@@ -75,17 +76,21 @@ void PeoplesUrlParser::processAuthority(std::string pastTheColon) {
     // //user:password@host:80/path
     // //          host:100
     // //          host:30/path            
-    auto byAtSign = mstr::split(pastTheColon,'@', 2);
+    auto authorityPath = mstr::drop(pastTheColon, 2);
+    // The last '@' before the path, or before a '?' or '#' after the first '@', ends the user name.
+    auto firstAt = authorityPath.find('@');
+    auto end = std::min(authorityPath.find('/'), authorityPath.find_first_of("?#", firstAt));
+    auto at = authorityPath.rfind('@', end);
 
-    if(byAtSign.size()==1) {
+    if(at == std::string::npos) {
         // just address, port, path
-        processAuthorityPath(mstr::drop(byAtSign[0],2));
+        processAuthorityPath(authorityPath);
     }
     else {
         // user:password
-        processUserPass(mstr::drop(byAtSign[0],2));
+        processUserPass(authorityPath.substr(0, at));
         // address, port, path
-        processAuthorityPath(byAtSign[1]);
+        processAuthorityPath(authorityPath.substr(at + 1));
     }
 }
 
@@ -99,6 +104,47 @@ void PeoplesUrlParser::cleanPath() {
     //     path=mstr::dropLast(path, 1);
     // }
     path = util_get_canonical_path(path);
+}
+
+static int hexValue(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+// A malformed escape is kept as-is, and %00 too, so a path never holds a NUL.
+std::string PeoplesUrlParser::percentDecode(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++)
+    {
+        if (s[i] == '%' && i + 2 < s.size())
+        {
+            int hi = hexValue(s[i + 1]), lo = hexValue(s[i + 2]);
+            if (hi >= 0 && lo >= 0 && (hi | lo) != 0)
+            {
+                out += (char)(hi * 16 + lo);
+                i += 2;
+                continue;
+            }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+std::string PeoplesUrlParser::getFilePath(bool decode) const
+{
+    std::string p = decode ? percentDecode(_filePath) : _filePath;
+    if (!mstr::startsWith(p, "/"))
+        p = "/" + p;
+    return util_get_canonical_path(p);
 }
 
 void PeoplesUrlParser::processPath()
@@ -202,7 +248,8 @@ std::string PeoplesUrlParser::base(void)
 
 
 uint16_t PeoplesUrlParser::getPort() {
-    return std::stoi(port);
+    int value = util_stoi(port).value_or(0);
+    return (value > 0 && value <= UINT16_MAX) ? value : 0;
 }
 
 std::string PeoplesUrlParser::queryParam(const std::string &key, const std::string &def) {
@@ -225,14 +272,6 @@ std::string PeoplesUrlParser::queryParam(const std::string &key, const std::stri
     return def;
 }
 
-
-std::unique_ptr<PeoplesUrlParser> PeoplesUrlParser::parseURL(const std::string &u) {
-    // Directly creating a unique_ptr using a private constructor workaround. If direct constructor was available, this wouldn't be needed
-    struct MakeUniqueEnabler : public PeoplesUrlParser {};
-    auto parser = std::make_unique<MakeUniqueEnabler>();
-    parser->resetURL(u);
-    return parser;
-}
 
 void PeoplesUrlParser::resetURL(const std::string u) {
 
@@ -286,6 +325,7 @@ void PeoplesUrlParser::resetURL(const std::string u) {
         path = pastTheScheme;
     }
 
+    _filePath = path;
     processPath();
 
     // Clean things up before exiting

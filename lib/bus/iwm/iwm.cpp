@@ -23,7 +23,7 @@
 #include "../device/iwm/disk2.h"
 #include "../device/iwm/iwmFuji.h"
 #include "../device/iwm/cpm.h"
-#include "../device/iwm/clock.h"
+#include "../device/iwm/iwmClock.h"
 
 #include "compat_esp.h" // empty IRAM_ATTR macro for FujiNet-PC
 
@@ -139,14 +139,14 @@ void systemBus::transaction_error(spError_t err)
   iwm_send_packet(_activeDev->id(), iwm_packet_type_t::status, err, nullptr, 0);
 }
 
-success_is_true systemBus::transaction_get(void *data, size_t len)
+size_result_t systemBus::transaction_get(void *data, size_t len)
 {
   assert(_transaction_state == TRANS_STATE::WILL_GET);
   _transaction_state = TRANS_STATE::DID_GET;
   auto spanData = command.data().value();
   len = std::min(len, spanData.size());
-  std::copy(spanData.begin(), spanData.end(), static_cast<uint8_t *>(data));
-  RETURN_SUCCESS_AS_TRUE();
+  std::copy(spanData.begin(), spanData.begin() + len, static_cast<uint8_t *>(data));
+  RETURN_SIZE(len);
 }
 
 void systemBus::transaction_send(const void *data, size_t len, bool is_error)
@@ -259,7 +259,7 @@ error_is_true systemBus::iwm_send_packet(uint8_t source, iwm_packet_type_t packe
   {
     r = smartport.iwm_send_packet_spi();
     retry--;
-  } while (r && retry); // retry if we get an error and haven't tried too many times
+  } while (r.is_error() && retry); // retry if we get an error and haven't tried too many times
 
   return r;
 }
@@ -319,6 +319,11 @@ void systemBus::send_status_dib_reply_packet()
                   &dib_packet, sizeof(dib_packet));
 }
 
+IWMBusIDMap::busDeviceID_t virtualDevice::id()
+{
+  return SYSTEM_BUS.busIDForDevice(this).value_or(0);
+}
+
 void virtualDevice::iwm_return_badcmd(const iwm_decoded_cmd_t &cmd)
 {
   //Handle possible data packet to avoid crash extended and non-extended
@@ -364,7 +369,6 @@ void systemBus::iwm_process(const iwm_decoded_cmd_t &cmd)
     iwm_send_packet(_activeDev->id(), iwm_packet_type_t::status, SP_ERR::NOERROR,
                     _transaction_response.data(), _transaction_response.size());
     _transaction_response.clear();
-    _transaction_response.shrink_to_fit();
     goto done;
   }
 
@@ -523,6 +527,23 @@ void virtualDevice::iwm_write(const iwm_decoded_cmd_t &cmd)
 void IRAM_ATTR systemBus::service()
 {
 #ifndef DEV_RELAY_SLIP
+#ifdef DEBUG
+  // phi_isr_handler() cannot print (the console write takes a mutex), so its counts are reported here.
+  static uint32_t cmd_errors, data_errors, ignored, timeouts, alloc_failures;
+  if (smartport.isr_cmd_checksum_errors != cmd_errors || smartport.isr_data_checksum_errors != data_errors
+      || smartport.isr_data_packets_ignored != ignored || smartport.isr_req_timeouts != timeouts
+      || diskii_xface.d2w_alloc_failures != alloc_failures)
+  {
+    cmd_errors = smartport.isr_cmd_checksum_errors;
+    data_errors = smartport.isr_data_checksum_errors;
+    ignored = smartport.isr_data_packets_ignored;
+    timeouts = smartport.isr_req_timeouts;
+    alloc_failures = diskii_xface.d2w_alloc_failures;
+    Debug_printf("\r\nIWM ISRs: %u cmd checksum errors, %u data checksum errors (%u ignored), %u REQ timeouts (last calc %02x pkt %02x), %u Disk II write buffer failures",
+                 (unsigned)cmd_errors, (unsigned)data_errors, (unsigned)ignored, (unsigned)timeouts,
+                 smartport.calc_checksum, smartport.pkt_checksum, (unsigned)alloc_failures);
+  }
+#endif
   // process smartport before diskII
   if (!serviceSmartPort())
     serviceDiskII();
@@ -546,8 +567,7 @@ bool IRAM_ATTR systemBus::serviceSmartPort()
     Debug_printf("\r\nReset");
 
     // clear all the device addresses
-    for (auto devicep : _daisyChain)
-      devicep->_devnum = 0;
+    resetAllBusIDs();
 
 #ifndef DEV_RELAY_SLIP
     while (iwm_phases() == iwm_phases_t::reset)
@@ -601,31 +621,24 @@ bool IRAM_ATTR systemBus::serviceSmartPort()
     }
     else
     {
-      for (auto devicep : _daisyChain)
+      command.decode(command_packet.data);
+      auto devID = remapDeviceAddress(command_packet.dest, command);
+      _activeDev = _daisyChain.deviceWithFujiID(devID);
+      if (_activeDev)
       {
-        // This could be a map of _devnum to devicep, then wouldn't have to loop.
-        if (command_packet.dest == devicep->_devnum)
+        if (iwm_req_deassert_timeout(50000))
         {
-          // wait for REQ to go low
-          if (iwm_req_deassert_timeout(50000))
-          {
-            Debug_printf("\nREQ timeout in command processing");
-            iwm_ack_deassert(); // go hi-Z
-            return true;
-          }
-#ifndef DEV_RELAY_SLIP
-          // need to take time here to service other ESP processes so they can catch up
-          taskYIELD(); // Allow other tasks to run
-#endif
-          // Debug_printf("\r\nCommand Packet:");
-          // print_packet(command_packet.data);
-
-          _activeDev = devicep;
-          // handle command
-          command.decode(command_packet.data);
-          iwm_process(command);
-          break; // we don't need to needlessly keep looping once we find it
+          Debug_printf("\nREQ timeout in command processing");
+          iwm_ack_deassert(); // go hi-Z
+          return true;
         }
+
+#ifndef DEV_RELAY_SLIP
+        // need to take time here to service other ESP processes so they can catch up
+        taskYIELD(); // Allow other tasks to run
+#endif
+
+        iwm_process(command);
       }
     }
 
@@ -636,6 +649,28 @@ bool IRAM_ATTR systemBus::serviceSmartPort()
   }                     // switch (phasestate)
 
   return true;
+}
+
+fujiDeviceID_t systemBus::remapDeviceAddress(uint8_t address, iwm_decoded_cmd_t &cmd)
+{
+  virtualDevice *devicep = deviceWithBusID(address);
+  fujiDeviceID_t devID = _daisyChain.fujiIDForDevice(devicep).value_or((fujiDeviceID_t) 0);
+
+#ifdef DEBUG_REMAP
+  Debug_printf("ADDRESS=%d INPUT DEV=0x%02x\n", address, devID);
+#endif // DEBUG_REMAP
+  if (devID >= FUJI_DEVICEID::NETWORK && devID <= FUJI_DEVICEID::NETWORK_LAST)
+  {
+    unsigned unit = cmd.unit();
+    if (!unit)
+      unit = _defaultNetworkUnit;
+    devID = (fujiDeviceID_t) (((unsigned) FUJI_DEVICEID::NETWORK) + unit - 1);
+  }
+
+#ifdef DEBUG_REMAP
+  Debug_printf("PACKET FOR FUJI_DEVICE 0x%02x\n", devID);
+#endif // DEBUG_REMAP
+  return devID;
 }
 
 #ifndef DEV_RELAY_SLIP
@@ -658,7 +693,7 @@ bool IRAM_ATTR systemBus::serviceDiskII()
         current_disk2 = diskii_xface.iwm_active_drive();
         IWM_ACTIVE_DISK2->change_track(0); // copy current track in for this drive
         diskii_xface.start(diskii_xface.iwm_active_drive() - 1,
-                           IWM_ACTIVE_DISK2->readonly); // start it up
+                           IWM_ACTIVE_DISK2->isReadOnly()); // start it up
       }
     } // make a call to start the RMT stream
     else
@@ -676,7 +711,7 @@ bool IRAM_ATTR systemBus::serviceDiskII()
       if (IWM_ACTIVE_DISK2->device_active) {
         IWM_ACTIVE_DISK2->change_track(0); // copy current track in for this drive
         diskii_xface.start(diskii_xface.iwm_active_drive() - 1,
-                           IWM_ACTIVE_DISK2->readonly); // start it up
+                           IWM_ACTIVE_DISK2->isReadOnly()); // start it up
       }
     }
     diskii_xface.d2_enable_seen |= diskii_xface.iwm_active_drive();
@@ -706,83 +741,44 @@ bool IRAM_ATTR systemBus::serviceDiskII()
 bool IRAM_ATTR systemBus::serviceDiskIIWrite()
 {
   iwm_write_data item;
-  int sector_num;
   uint8_t *decoded;
-  size_t decode_len;
-  size_t sector_start, sector_end;
-  bool found_start, found_end;
-  size_t bitlen, used;
+  size_t bitlen;
 
 
   if (!xQueueReceive(diskii_xface.iwm_write_queue, &item, 0))
     return false;
 
+  if (diskii_xface.iwm_write_drops)
+  {
+    Debug_printf("\r\nDisk II write items dropped (queue full): %u",
+                 (unsigned)diskii_xface.iwm_write_drops);
+    diskii_xface.iwm_write_drops = 0;
+  }
+
   Debug_printf("\r\nDisk II iwm queue receive %u %u %u %u",
                item.length, item.track_begin, item.track_end, item.track_numbits);
-  // gap 1            = 16 * 10
-  // sector header    = 10 * 8          [D5 AA 96] + 4 + [DE AA EB]
-  // gap 2            = 7 * 10
-  // sector data      = (6 + 343) * 8   [D5 AA AD] + 343 + [DE AA EB]
-  // gap 3            = 16 * 10
-  // per sector bits  = 3102
-
-  // Take advantage of fixed sector positions of mediaTypeDSK serialise_track()
-  // (as listed above)
-  sector_num = (item.track_begin - 16 * 10) / 3102;
 
   bitlen = (item.track_end + item.track_numbits - item.track_begin) % item.track_numbits;
-  Debug_printf("\r\nDisk II write Qtrack/sector: %i/%i  bit_len: %i",
-               item.quarter_track, sector_num, bitlen);
+  Debug_printf("\r\nDisk II write Qtrack: %i  bit_len: %i", item.quarter_track, bitlen);
   if (bitlen) {
     decoded = (uint8_t *) malloc(item.length);
-    decode_len = diskii_xface.iwm_decode_buffer(item.buffer, item.length,
-                                                smartport.f_spirx, D2W_CHUNK_SIZE * 2 * 8,
-                                                decoded, &used);
-    Debug_printf("\r\nDisk II used: %u %lx", used, decoded);
-
-    // Find start of sector: D5 AA AD
-    for (sector_start = 0; decode_len > 349 && sector_start <= decode_len - 349; sector_start++)
-      if (decoded[sector_start]      == 0xD5
-          && decoded[sector_start+1] == 0xAA
-          && decoded[sector_start+2] == 0xAD)
-        break;
-    found_start = sector_start <= decode_len - 349;
-
-    // Find end of sector too: DE AA EB
-    for (sector_end = 0; decode_len > 3 && sector_end <= decode_len - 3; sector_end++)
-      if (decoded[sector_end]      == 0xDE
-          && decoded[sector_end+1] == 0xAA
-          && decoded[sector_end+2] == 0xEB)
-        break;
-    found_end = sector_end <= decode_len - 3;
-
-    if (!found_start && found_end) {
-      Debug_printf("\r\nDisk II no prologue found");
-#if 0
-      sector_start = sector_end - 346;
-      found_start = true;
-#endif
+    if (!decoded)
+    {
+      Debug_printv("could not allocate %u byte Disk II decode buffer, free heap: %lu",
+                   item.length, fnSystem.get_free_heap_size());
+      free(item.buffer);
+      return true;
     }
+    uint32_t decodedBits = diskii_xface.iwm_decode_bits(item.buffer, item.length,
+                                                        smartport.f_spirx,
+                                                        D2W_CHUNK_SIZE * 2 * 8, decoded,
+                                                        item.length);
+    Debug_printf("\r\nDisk II decoded bits: %lu", decodedBits);
 
-    if (found_start && found_end && sector_end - sector_start == 346) {
-      uint8_t sector_data[343]; // Need enough room to demap and de-xor
-      uint16_t checksum;
-
-      // This printf nudges timing too much
-      // Debug_printf("\r\nDisk II sector data: %i", sector_start + 3);
-      checksum = decode_6_and_2(sector_data, &decoded[sector_start + 3]);
-      if ((checksum >> 8) != (checksum & 0xff))
-        Debug_printf("\r\nDisk II checksum mismatch: %04x", checksum);
-
-      iwmDisk2 *disk_dev = IWM_ACTIVE_DISK2;
-      disk_dev->write_sector(item.quarter_track, sector_num, sector_data);
+    iwmDisk2 *disk_dev = IWM_ACTIVE_DISK2;
+    if (disk_dev->writeBits(item.quarter_track, item.track_begin, decoded, decodedBits)
+            .is_success())
       disk_dev->change_track(0);
-    }
-    else {
-      Debug_printf("\r\nDisk II sector not found");
-    }
-
-    // FIXME - is there another sector to decode?
 
     free(decoded);
   }
@@ -837,43 +833,33 @@ void systemBus::handle_init()
 
   // iwm_rddata_clr();
 
-  // to do - get the next device in the daisy chain and assign ID
-  for (auto it = _daisyChain.begin(); it != _daisyChain.end(); ++it)
-  {
-    // assign dev numbers
-    pDevice = (*it);
+  pDevice = firstDeviceWithNoBusID();
+  if (pDevice) {
     pDevice->switched = false; //reset switched condition on init
-    if (pDevice->id() == 0)
-    {
-      _activeDev = pDevice;
-      _activeDev->_devnum = command_packet.dest; // assign address
-      if (++it == _daisyChain.end())
-        err = SP_ERR::ENDOFCHAIN; // end of the line, so status=non zero - to do: check GPIO for another device in the physical daisy chain
-      Debug_printf("\r\nSending INIT Response Packet...");
-      send_init_reply_packet(command_packet.dest, err);
-
-      // smartport.iwm_send_packet_spi((uint8_t *)_activeDev->packet_buffer); // timeout error return is not handled here (yet?)
-
-      // print_packet ((uint8_t*) packet_buffer,get_packet_length());
-
-      Debug_printf("\r\nDrive: %02x\r\n", _activeDev->id());
-      fnLedManager.set(LED_BUS, false);
-      return;
-    }
+    fujiDeviceID_t fujiID = _daisyChain.fujiIDForDevice(pDevice).value();
+    _busMap.assignBusIDToFujiID(command_packet.dest, fujiID);
+    if (firstDeviceWithNoBusID() == nullptr)
+      err = SP_ERR::ENDOFCHAIN;
+    send_init_reply_packet(command_packet.dest, err);
+    Debug_printf("\r\nDrive: %02x\r\n", pDevice->id());
   }
 
   fnLedManager.set(LED_BUS, false);
 }
 
-// Add device to SIO bus
-void systemBus::addDevice(virtualDevice *pDevice, iwm_fujinet_type_t deviceType)
+// Add device to IWM bus
+void systemBus::addDevice(virtualDevice *pDevice, fujiDeviceID_t deviceType,
+                          bool participatesInBusIDAssignment=true)
 {
-  // SmartPort interface assigns device numbers to the devices in the daisy chain one at a time
-  // as opposed to using standard or fixed device ID's like Atari SIO. Therefore, an emulated
-  // device cannot rely on knowing its device number until it is assigned.
-  // Instead of using device_id's to know what kind a specific device is, smartport
-  // uses a Device Information Block (DIB) that is returned in a status call for DIB. The
-  // DIB includes a 16-character string, Device type byte, and Device subtype byte.
+  // SmartPort interface assigns device numbers to the devices in the
+  // daisy chain one at a time as opposed to using standard or fixed
+  // device ID's like Atari SIO. Therefore, an emulated device cannot
+  // rely on knowing its device number until it is assigned.  Instead
+  // of using device_id's to know what kind a specific device is,
+  // smartport uses a Device Information Block (DIB) that is returned
+  // in a status call for DIB. The DIB includes a 16-character string,
+  // Device type byte, and Device subtype byte.
+
   // In the IIgs firmware reference, the following device types are defined:
   // 0 - memory cards (internal to the machine)
   // 1 - Apple and Uni 3.5 drives
@@ -885,83 +871,88 @@ void systemBus::addDevice(virtualDevice *pDevice, iwm_fujinet_type_t deviceType)
   // 0x20 == 0 -> removable media (1 means non removable)
 
   // todo: work out how to use addDevice
-  // we can add devices and indicate they are not initialized and have no device ID - call it a value of 0
-  // when the SP bus goes into RESET, we would rip through the list setting initialized to false and
-  // setting device id's to 0. Then on each INIT command, we iterate through the list, setting
-  // initialized to true and assigning device numbers as assigned by the smartport controller in the A2.
-  // so I need "reset()" and "initialize()" functions.
 
-  // todo: I need a way to internally keep track of what kind of device each one is. I'm thinking an
-  // enumerated class type might work well here. It can be expanded as needed and an extra case added
-  // below. I can also make this a switch case structure to ensure each case of the class is handled.
+  // we can add devices and indicate they are not initialized and have
+  // no device ID - call it a value of 0 when the SP bus goes into
+  // RESET, we would rip through the list setting initialized to false
+  // and setting device id's to 0. Then on each INIT command, we
+  // iterate through the list, setting initialized to true and
+  // assigning device numbers as assigned by the smartport controller
+  // in the A2.  so I need "reset()" and "initialize()" functions.
+
+  // todo: I need a way to internally keep track of what kind of
+  // device each one is. I'm thinking an enumerated class type might
+  // work well here. It can be expanded as needed and an extra case
+  // added below. I can also make this a switch case structure to
+  // ensure each case of the class is handled.
 
   // assign dedicated pointers to certain devices
   switch (deviceType)
   {
-  case iwm_fujinet_type_t::CPM:
+  case FUJI_DEVICEID::CPM:
     if ( !Config.get_cpm_enabled() )
       return;
-    break;
-  case iwm_fujinet_type_t::Printer:
-    _printerdev = (iwmPrinter *)pDevice;
     break;
   default:
       break;
   }
 
-  pDevice->_devnum = 0;
+  _daisyChain.addDevice(pDevice, deviceType);
+  _busMap.addFujiID(deviceType, participatesInBusIDAssignment);
+
   pDevice->_initialized = false;
-
-  _daisyChain.push_front(pDevice);
 }
 
-// Removes device from the SIO bus.
-// Note that the destructor is called on the device!
-void systemBus::remDevice(virtualDevice *p)
+std::optional<IWMBusIDMap::busDeviceID_t> systemBus::busIDForDevice(virtualDevice *device)
 {
-  _daisyChain.remove(p);
+  auto fujiID = _daisyChain.fujiIDForDevice(device);
+
+  if (fujiID.has_value())
+    return _busMap.busIDForFujiID(fujiID.value());
+  return std::nullopt;
 }
 
-// Should avoid using this as it requires counting through the list
-int systemBus::numDevices()
+virtualDevice *systemBus::deviceWithBusID(IWMBusIDMap::busDeviceID_t busID)
 {
-  int i = 0;
-  __BEGIN_IGNORE_UNUSEDVARS
-  for (auto devicep : _daisyChain)
-    i++;
-  return i;
-  __END_IGNORE_UNUSEDVARS
-}
+  auto fujiID = _busMap.fujiIDForBusID(busID);
 
-void systemBus::changeDeviceId(virtualDevice *p, int device_id)
-{
-  for (auto devicep : _daisyChain)
-  {
-    if (devicep == p)
-      devicep->_devnum = device_id;
-  }
-}
-
-virtualDevice *systemBus::deviceById(int device_id)
-{
-  for (auto devicep : _daisyChain)
-  {
-    if (devicep->_devnum == device_id)
-      return devicep;
-  }
+  if (fujiID.has_value())
+    return _daisyChain.deviceWithFujiID(fujiID.value());
   return nullptr;
 }
 
-void systemBus::enableDevice(uint8_t device_id)
+virtualDevice *systemBus::firstDeviceWithNoBusID()
 {
-  virtualDevice *p = deviceById(device_id);
-  p->device_active = true;
+  for (auto devicep : _daisyChain)
+  {
+    auto fujiID = _daisyChain.fujiIDForDevice(devicep);
+    if (fujiID.has_value()
+        && _busMap.participatesInBusIDAssignment(fujiID.value())
+        && !_busMap.busIDForFujiID(fujiID.value()).has_value())
+      return devicep;
+  }
+
+  return nullptr;
 }
 
-void systemBus::disableDevice(uint8_t device_id)
+void systemBus::assignFujiIDToDevice(virtualDevice *device, fujiDeviceID_t fujiID)
 {
-  virtualDevice *p = deviceById(device_id);
-  p->device_active = false;
+  auto oldID = _daisyChain.fujiIDForDevice(device);
+  SystemBusBase::assignFujiIDToDevice(device, fujiID);
+  _busMap.changeFujiID(oldID.value(), fujiID);
+}
+
+iwmPrinter *systemBus::getPrinter()
+{
+  return dynamic_cast<iwmPrinter*>(_daisyChain.deviceWithFujiID(FUJI_DEVICEID::PRINTER));
+}
+
+void systemBus::setDefaultNetworkUnit(uint8_t unit)
+{
+  const unsigned NET_HIGHEST =
+    ((unsigned) FUJI_DEVICEID::NETWORK_LAST) - ((unsigned) FUJI_DEVICEID::NETWORK);
+  if (unit > 0 && unit <= NET_HIGHEST)
+    _defaultNetworkUnit = unit;
 }
 
 // Give devices an opportunity to clean up before a reboot
@@ -981,4 +972,10 @@ void systemBus::shutdown()
   smartport.end_request_thread();
 #endif
 }
+void systemBus::setFuji(fujiDevice *fuji)
+{
+  SystemBusBase::setFuji(fuji);
+  platformFuji = static_cast<iwmFuji *>(theFuji);
+}
+
 #endif /* BUILD_APPLE */

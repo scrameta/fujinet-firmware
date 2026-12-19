@@ -1,6 +1,7 @@
 #include "meatloaf.h"
 
-#include <dirent.h>
+#include "compat_dirent.h"
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -10,6 +11,7 @@
 std::unordered_map<std::string, MFile*> FileBroker::file_repo;
 std::unordered_map<std::string, MStream*> StreamBroker::stream_repo;
 
+#ifdef ESP_PLATFORM
 #ifdef FLASH_SPIFFS
 #include "esp_spiffs.h"
 #endif
@@ -17,6 +19,7 @@ std::unordered_map<std::string, MStream*> StreamBroker::stream_repo;
 #ifdef FLASH_LITTLEFS
 #include "esp_littlefs.h"
 #endif
+#endif /* ESP_PLATFORM */
 
 
 //#include "meat_broker.h"
@@ -40,6 +43,7 @@ std::unordered_map<std::string, MStream*> StreamBroker::stream_repo;
 
 // Device
 #include "device/flash.h"
+#include "device/fnfile.h"
 #include "device/sd.h"
 
 // Disk
@@ -58,8 +62,11 @@ std::unordered_map<std::string, MStream*> StreamBroker::stream_repo;
 // Loaders
 
 // Network
+// HTTP needs esp_http_client, TNFS needs the ESP VFS
+#ifdef ESP_PLATFORM
 #include "network/http.h"
 #include "network/tnfs.h"
+#endif
 // #include "network/ipfs.h"
 // #include "network/smb.h"
 // #include "network/ws.h"
@@ -67,8 +74,11 @@ std::unordered_map<std::string, MStream*> StreamBroker::stream_repo;
 // Scanners
 
 // Service
+// CommodoreServer needs lwIP and ML: needs HTTP
+#ifdef ESP_PLATFORM
 #include "service/csip.h"
 #include "service/ml.h"
+#endif
 
 // Tape
 #include "tape/t64.h"
@@ -99,6 +109,7 @@ DFIMFileSystem dfiFS;
 
 // File
 P00MFileSystem p00FS;
+FnFileMFileSystem fnfileFS;
 
 // Disk
 D64MFileSystem d64FS;
@@ -110,15 +121,19 @@ D90MFileSystem d90FS;
 DNPMFileSystem dnpFS;
 
 // Network
+#ifdef ESP_PLATFORM
 HTTPMFileSystem httpFS;
 TNFSMFileSystem tnfsFS;
+#endif
 // IPFSFileSystem ipfsFS;
 // TcpFileSystem tcpFS;
 //WSFileSystem wsFS;
 
 // Service
+#ifdef ESP_PLATFORM
 CSIPMFileSystem csipFS;
 MLMFileSystem mlFS;
+#endif
 
 // Tape
 T64MFileSystem t64FS;
@@ -136,8 +151,11 @@ std::vector<MFileSystem*> MFSOwner::availableFS {
     &d64FS, &d71FS, &d80FS, &d81FS, &d82FS, &d90FS, &dnpFS,
     &d8bFS, &dfiFS,
     &p00FS,
+    &fnfileFS,
+#ifdef ESP_PLATFORM
     &httpFS, &tnfsFS,
     &csipFS, &mlFS,
+#endif
     &t64FS, &tcrtFS
 //    &ipfsFS, &tcpFS,
 //    &tnfsFS
@@ -255,11 +273,12 @@ MFile* MFSOwner::File(std::string path) {
 MFile* MFSOwner::NewFile(std::string path) {
 
     auto newFile = File(path);
-    if ( newFile != nullptr )
+    if ( newFile == nullptr )
         return nullptr;
-    
+
     if (newFile->exists()) {
         Debug_printv("File already exists [%s]", path.c_str());
+        delete newFile;
         return nullptr;
     }
 
@@ -271,10 +290,10 @@ MFile* MFSOwner::NewFile(std::string path) {
 
 std::string MFSOwner::existsLocal( std::string path )
 {
-    auto url = PeoplesUrlParser::parseURL( path );
+    PeoplesUrlParser url( path );
 
     // Debug_printv( "path[%s] name[%s] size[%d]", path.c_str(), url.name.c_str(), url.name.size() );
-    if ( url->name.size() == 16 )
+    if ( url.name.size() == 16 )
     {
         struct stat st;
         int i = stat(std::string(path).c_str(), &st);
@@ -285,8 +304,8 @@ std::string MFSOwner::existsLocal( std::string path )
             DIR *dir;
             struct dirent *ent;
 
-            std::string p = url->pathToFile();
-            std::string name = url->name;
+            std::string p = url.pathToFile();
+            std::string name = url.name;
             // Debug_printv( "pathToFile[%s] basename[%s]", p.c_str(), name.c_str() );
             if ((dir = opendir ( p.c_str() )) != NULL)
             {
@@ -375,7 +394,7 @@ MFile::MFile(MFile* path, std::string name) : MFile(path->path + "/" + name) {
     }
 }
 
-bool MFile::operator!=(nullptr_t ptr) {
+bool MFile::operator!=(std::nullptr_t ptr) {
     return m_isNull;
 }
 
@@ -403,7 +422,7 @@ MStream* MFile::getSourceStream(std::ios_base::openmode mode) {
     //Debug_printv("containerStream isRandomAccess[%d] isBrowsable[%d]", containerStream->isRandomAccess(), containerStream->isBrowsable());
 
     // will be replaced by streamBroker->getDecodedStream(this, mode, containerStream)
-    MStream* decodedStream(getDecodedStream(containerStream)); // wrap this stream into decoded stream, i.e. unpacked zip files
+    std::unique_ptr<MStream> decodedStream(getDecodedStream(containerStream)); // wrap this stream into decoded stream, i.e. unpacked zip files
     decodedStream->url = this->url;
     //Debug_printv("decodedStream isRandomAccess[%d] isBrowsable[%d]", decodedStream->isRandomAccess(), decodedStream->isBrowsable());
 
@@ -432,7 +451,7 @@ MStream* MFile::getSourceStream(std::ios_base::openmode mode) {
             if(mstr::compare(this->pathInStream, pointedFile))
             {
                 //Debug_printv("returning decodedStream 1");
-                return decodedStream;
+                return decodedStream.release();
             }
 
             pointedFile = decodedStream->seekNextEntry();
@@ -443,7 +462,7 @@ MStream* MFile::getSourceStream(std::ios_base::openmode mode) {
     }
 
     //Debug_printv("returning decodedStream 2");
-    return decodedStream;
+    return decodedStream.release();
 };
 
 bool MFile::format(std::string header, std::string id)
@@ -679,6 +698,7 @@ uint64_t MFile::getAvailableSpace()
     }
     else
     {
+#ifdef ESP_PLATFORM
         size_t total = 0, used = 0;
 #ifdef FLASH_SPIFFS
         esp_spiffs_info("flash", &total, &used);
@@ -688,6 +708,7 @@ uint64_t MFile::getAvailableSpace()
         size_t free = total - used;
         //Debug_printv("total[%d] used[%d] free[%d]", total, used, free);
         return free;
+#endif /* ESP_PLATFORM */
     }
 
     return 65535;

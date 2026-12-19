@@ -5,6 +5,7 @@
  inherited from by other, full-fledged printer classes (e.g. Atari 820/822)
 */
 #include <string>
+#include <vector>
 
 #include "../../include/atascii.h"
 
@@ -47,12 +48,13 @@ protected:
     bool textMode = true;
     colorMode_t colorMode = colorMode_t::off;
 
-    int pageObjects[256];
+    std::vector<int> pageObjects;
     int pdf_pageCounter = 0.;
-    size_t objLocations[256]; // reference table storage
-    int pdf_objCtr = 0;       // count the objects
+    std::vector<size_t> objLocations; // file offset of each object, by number
+    int pdf_objCtr = 0;               // count the objects
 
     void pdf_header();
+    void pdf_mark_object(int object);
     void pdf_add_fonts(); // pdfFont_t *fonts[],
     void pdf_new_page();
     void pdf_begin_text(double Y);
@@ -70,6 +72,8 @@ protected:
 
     virtual void pdf_clear_modes() = 0;
     virtual void pdf_handle_char(uint16_t c, uint8_t aux1, uint8_t aux2) = 0;
+    // whether pdf_handle_char() draws the byte; only a drawn byte wraps a full line
+    virtual bool pdf_will_print(uint16_t) const { return true; }
     virtual bool process_buffer(uint8_t linelen, uint8_t aux1, uint8_t aux2) override;
 
     virtual void pre_close_file() override;

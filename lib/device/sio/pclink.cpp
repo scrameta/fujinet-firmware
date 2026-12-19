@@ -166,28 +166,8 @@ static DEVICE device[16];       /* one PCLINK device with 16 units */
 #  define COM_COMD 0
 #  define COM_DATA 1
 
-static void pclink_ack(ushort devno, ushort d, uchar what);
-static uint8_t pclink_read(uint8_t *buf, int len);
+static void pclink_ack(uchar devno, ushort d, uchar what);
 static void pclink_write(uint8_t *buf, int len);
-
-/* Calculate Atari-style CRC for the given buffer
- */
-static uchar
-calc_checksum(uchar *buf, int how_much)
-{
-        uchar cksum = 0;
-        ushort nck;
-        int i;
-
-        for (i = 0; i < how_much; i++)
-        {
-                nck = cksum + buf[i];
-                cksum = (nck > 0x00ff) ? (nck + 1) : nck;
-                cksum &= 0x00ff;
-        }
-
-        return cksum;
-}
 
 static void
 unix_time_2_sdx(time_t *todp, uchar *ob)
@@ -710,7 +690,7 @@ do_pclink_init(int server_cold_start)
                         device[unit].status.stat = 0;
                         device[unit].status.err = 1;
                         device[unit].status.tmot = 0;
-                        device[unit].status.none = FUJI_DEVICEID_PCLINK;
+                        device[unit].status.none = (uchar) FUJI_DEVICEID::PCLINK;
                 }
         }
 }
@@ -747,22 +727,25 @@ validate_user_path(char *defwd, char *newpath)
 static int
 validate_user_path(char *defwd, char *newpath)
 {
-        char *d, oldwd[1024], newwd[1024];
+    char *d, oldwd[1024], newwd[1024];
 
-        (void)getcwd(oldwd, sizeof(oldwd));
-        if (chdir(newpath) < 0)
-                return 0;
-        (void)getcwd(newwd, sizeof(newwd));
-        (void)chdir(oldwd);
+    if (!getcwd(oldwd, sizeof(oldwd)))
+        return 0;
+    if (chdir(newpath) < 0)
+        return 0;
+    if (!getcwd(newwd, sizeof(newwd)))
+        return 0;
+    if (chdir(oldwd) < 0)
+        return 0;
 
-        d = strstr(newwd, defwd);
+    d = strstr(newwd, defwd);
 
-        if (d == NULL)
-                return 0;
-        if (d != newwd)
-                return 0;
+    if (d == NULL)
+        return 0;
+    if (d != newwd)
+        return 0;
 
-        return 1;
+    return 1;
 }
 
 static int
@@ -905,14 +888,14 @@ timestamp2mtime(uchar *stamp)
  */
 
 static void
-do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
+do_pclink(uchar devno, fujiCommandID_t ccom, uchar caux1, uchar caux2)
 {
-        uchar ck, sck, fno, ob[7], handle;
+        uchar fno, ob[7], handle;
         ushort cunit = caux2 & 0x0f, parsize;
         ulong faux;
         struct stat sb;
         struct dirent *dp;
-        static uchar old_ccom = 0;
+        static fujiCommandID_t old_ccom = (fujiCommandID_t) 0;
 
         if (caux2 & 0xf0)       /* protocol version number must be 0 */
         {
@@ -928,24 +911,21 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                 return;
         }
 
-        if (ccom == 'P')
+        if (ccom == CMD::PCLINK_PARBLK)
         {
                 PARBUF pbuf;
 
                 pclink_ack(devno, cunit, 'a');  /* ack the command (late_ack) */
 
                 memset(&pbuf, 0, sizeof(PARBUF));
-                sck = pclink_read((uchar *)&pbuf, (int)parsize);  // read data + checksum byte
-                ck = calc_checksum((uchar *)&pbuf, (int)parsize); // calculate checksum from data
 
                 device[cunit].status.stat &= ~0x02;
 
-                pclink_ack(devno, cunit, 'A');  /* ack the received block */
-
-                if (ck != sck)
+                // Reads the block and acks it; the command itself was accepted above
+                if (SYSTEM_BUS.transaction_get(&pbuf, parsize).is_error())
                 {
                         device[cunit].status.stat |= 0x02;
-                        Debug_printf("PARBLK CRC error, Atari: $%02x, PC: $%02x\n", sck, ck);
+                        Debug_printf("PARBLK CRC error\n");
                         device[cunit].status.err = 143;
                         goto complete;
                 }
@@ -1009,7 +989,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                 uchar *mem;
                 ulong blk_size = (faux & 0x0000FFFFL), buffer;
 
-                if (ccom == 'P')
+                if (ccom == CMD::PCLINK_PARBLK)
                 {
                         if ((handle > 15) || (iodesc[handle].fps.file == NULL))
                         {
@@ -1047,7 +1027,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                         goto complete;
                 }
 
-                if ((ccom == 'R') && (old_ccom == 'R'))
+                if ((ccom == CMD::PCLINK_EXEC) && (old_ccom == CMD::PCLINK_EXEC))
                 {
                         pclink_ack(devno, cunit, 'N');
                         Debug_printf("serial communication error, abort\n");
@@ -1147,7 +1127,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                 uchar *mem;
                 ulong blk_size = (faux & 0x0000FFFFL);
 
-                if (ccom == 'P')
+                if (ccom == CMD::PCLINK_PARBLK)
                 {
                         if ((handle > 15) || (iodesc[handle].fps.file == NULL))
                         {
@@ -1171,7 +1151,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                         goto complete;
                 }
 
-                if ((ccom == 'R') && (old_ccom == 'R'))
+                if ((ccom == CMD::PCLINK_EXEC) && (old_ccom == CMD::PCLINK_EXEC))
                 {
                         pclink_ack(devno, cunit, 'N');
                         Debug_printf("serial communication error, abort\n");
@@ -1194,14 +1174,10 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                 //mem = (uchar*)malloc(blk_size + 1);
                 mem = (uchar*)malloc(blk_size);
 
-                sck = pclink_read(mem, blk_size);  // read data + checksum byte
-                ck = calc_checksum(mem, blk_size); // calculate checksum from data
-
-                pclink_ack(devno, cunit, 'A');  /* ack the block of data */
-
-                if (ck != sck)
+                // Reads the block and acks it; the command itself was accepted above
+                if (SYSTEM_BUS.transaction_get(mem, blk_size).is_error())
                 {
-                        Debug_printf("FWRITE: block CRC mismatch (sent $%02x, calculated $%02x)\n", sck, ck);
+                        Debug_printf("FWRITE: block CRC mismatch\n");
                         device[cunit].status.err = 143;
                         free(mem);
                         goto complete;
@@ -1251,7 +1227,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                         goto complete;
                 }
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         Debug_printf("bad exec\n");
@@ -1282,7 +1258,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                 //uchar out[4];
                 uchar out[3];
 
-                if (ccom == 'P')
+                if (ccom == CMD::PCLINK_PARBLK)
                 {
                         if ((handle > 15) || (iodesc[handle].fps.file == NULL))
                         {
@@ -1320,7 +1296,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
 
         if (fno == 0x06)        /* FNEXT */
         {
-                if (ccom == 'P')
+            if (ccom == CMD::PCLINK_PARBLK)
                 {
                         device[cunit].status.err = 1;
 
@@ -1328,7 +1304,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                         goto complete;
                 }
 
-                if ((ccom == 'R') && (old_ccom == 'R'))
+            if ((ccom == CMD::PCLINK_EXEC) && (old_ccom == CMD::PCLINK_EXEC))
                 {
                         pclink_ack(devno, cunit, 'N');
                         Debug_printf("serial communication error, abort\n");
@@ -1411,7 +1387,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                 time_t mtime;
                 char pathname[1024];
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -1456,7 +1432,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
 
         if (fno == 0x08)        /* INIT */
         {
-                if (ccom == 'R')
+            if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -1467,14 +1443,14 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                 do_pclink_init(0);
 
                 device[cunit].parbuf.handle = 0xff;
-                device[cunit].status.none = FUJI_DEVICEID_PCLINK;
+                device[cunit].status.none = (uchar) FUJI_DEVICEID::PCLINK;
                 device[cunit].status.err = 1;
                 goto complete;
         }
 
         if ((fno == 0x09) || (fno == 0x0a))     /* FOPEN/FFIRST */
         {
-                if (ccom == 'P')
+            if (ccom == CMD::PCLINK_PARBLK)
                 {
                         Debug_printf("mode: $%02x, atr1: $%02x, atr2: $%02x, path: '%s', name: '%s'\n", \
                                 device[cunit].parbuf.fmode, device[cunit].parbuf.fatr1, \
@@ -1501,7 +1477,7 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                         struct stat tempstat;
                         char newpath[1024], raw_name[12];
 
-                        if ((ccom == 'R') && (old_ccom == 'R'))
+                        if ((ccom == CMD::PCLINK_EXEC) && (old_ccom == CMD::PCLINK_EXEC))
                         {
                                 pclink_ack(devno, cunit, 'N');
                                 Debug_printf("serial communication error, abort\n");
@@ -1671,21 +1647,21 @@ do_pclink(uchar devno, uchar ccom, uchar caux1, uchar caux2)
                                 }
 
                                 if ((device[cunit].parbuf.fmode & 0x0d) == 0x04)
-                                        iodesc[i].fps.file = fopen(newpath, "r");
+                                        iodesc[i].fps.file = fopen(newpath, "rb");
                                 else if ((device[cunit].parbuf.fmode & 0x0d) == 0x08)
                                 {
-                                        iodesc[i].fps.file = fopen(newpath, "w");
+                                        iodesc[i].fps.file = fopen(newpath, "wb");
                                         if (iodesc[i].fps.file)
                                                 sb.st_size = 0;
                                 }
                                 else if ((device[cunit].parbuf.fmode & 0x0d) == 0x09)
                                 {
-                                        iodesc[i].fps.file = fopen(newpath, "r+");
+                                        iodesc[i].fps.file = fopen(newpath, "r+b");
                                         if (iodesc[i].fps.file)
                                                 fseek(iodesc[i].fps.file, sb.st_size, SEEK_SET);
                                 }
                                 else if ((device[cunit].parbuf.fmode & 0x0d) == 0x0c)
-                                        iodesc[i].fps.file = fopen(newpath, "r+");
+                                        iodesc[i].fps.file = fopen(newpath, "r+b");
 
                                 closedir(dh);
                                 dp = NULL;
@@ -1821,7 +1797,7 @@ complete_fopen:
                 DIR *renamedir;
                 ulong fcnt = 0;
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -1921,7 +1897,7 @@ complete_fopen:
                 DIR *deldir;
                 ulong delcnt = 0;
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -1996,7 +1972,7 @@ complete_fopen:
                 ulong fcnt = 0;
                 uchar fatr2 = device[cunit].parbuf.fatr2;
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -2085,7 +2061,7 @@ complete_fopen:
                 uchar dt[6];
                 struct stat dummy;
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -2157,7 +2133,7 @@ complete_fopen:
         {
                 char newpath[1024], fname[12];
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -2234,7 +2210,7 @@ complete_fopen:
                 ulong i;
                 char newpath[1024];
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -2274,7 +2250,7 @@ complete_fopen:
 
                 device[cunit].status.err = 1;
 
-                if (ccom == 'P')
+                if (ccom == CMD::PCLINK_PARBLK)
                 {
                         Debug_printf("device $%02x\n", cunit);
                         goto complete;
@@ -2343,7 +2319,7 @@ complete_fopen:
 
                 device[cunit].status.err = 1;
 
-                if (ccom == 'P')
+                if (ccom == CMD::PCLINK_PARBLK)
                 {
                         Debug_printf("device $%02x\n", cunit);
                         goto complete;
@@ -2428,7 +2404,7 @@ complete_fopen:
 
                 device[cunit].status.err = 1;
 
-                if (ccom == 'R')
+                if (ccom == CMD::PCLINK_EXEC)
                 {
                         pclink_ack(devno, cunit, 'A');  /* ack the command */
                         device[cunit].status.err = 176;
@@ -2488,41 +2464,6 @@ exit:
 }
 
 /*
- * PCLink specific version of bus_to_peripheral(), no ACK/NAK is send here
- */
-static uint8_t
-pclink_read(uint8_t *buf, int len)
-{
-    // Retrieve data frame from computer
-    Debug_printf("<-SIO read (PCLINK) %hu bytes\n", len);
-
-#ifndef ESP_PLATFORM
-    if (SYSTEM_BUS.isBoIP())
-    {
-        SYSTEM_BUS.netsio_write_size(len); // set hint for NetSIO
-    }
-#endif
-
-    __BEGIN_IGNORE_UNUSEDVARS
-    size_t l = SYSTEM_BUS.read(buf, len);
-    __END_IGNORE_UNUSEDVARS
-
-    // Wait for checksum
-    while (SYSTEM_BUS.available() <= 0)
-        fnSystem.yield();
-    uint8_t ck_rcv = SYSTEM_BUS.read();
-
-#ifdef VERBOSE_SIO
-    Debug_printf("RECV <%u> BYTES, checksum: %hu\n\t", (unsigned int)l, ck_rcv);
-    for (int i = 0; i < len; i++)
-        Debug_printf("%02x ", buf[i]);
-    Debug_print("\n");
-#endif
-
-    return ck_rcv;
-}
-
-/*
  * PCLink specific version of bus_to_computer(), no C/E is send here
  */
 static void
@@ -2557,7 +2498,7 @@ get_device_status(ushort devno, ushort d, uchar *st)
 }
 
 static void
-pclink_ack(ushort devno, ushort d, uchar what)
+pclink_ack(uchar devno, ushort d, uchar what)
 {
     fnSystem.delay_microseconds(DELAY_T4);
 
@@ -2594,10 +2535,8 @@ void sioPCLink::send_ack_byte(uint8_t  what)
         switch (what)
         {
         case 'a':
-#ifndef ESP_PLATFORM
         SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
         break;
-#endif
     case 'A':
         SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
         break;
@@ -2664,7 +2603,7 @@ void sioPCLink::sio_status(const FujiSIOPacket &packet)
 void sioPCLink::sio_process(const FujiSIOPacket &packet)
 {
     uchar cunit = packet.param8(1) & 0x0f; /* PCLink ignores DUNIT */
-    uchar cdev = FUJI_DEVICEID_PCLINK;
+    uchar cdev = (uchar) FUJI_DEVICEID::PCLINK;
     uchar devno = cdev >> 4; // ??? magical 6
 
     if (!Config.get_pclink_enabled())
@@ -2680,21 +2619,21 @@ void sioPCLink::sio_process(const FujiSIOPacket &packet)
     {
         switch (packet.command())
         {
-        case 'P':
+        case CMD::PCLINK_PARBLK:
             Debug_println("PARBLK");
             do_pclink(devno, packet.command(), packet.param(0), packet.param(1));
             break;
-        case 'R':
+        case CMD::PCLINK_EXEC:
             Debug_println("EXEC");
             do_pclink(devno, packet.command(), packet.param(0), packet.param(1));
             break;
-        case 'S':       /* status */
+        case CMD::PCLINK_STATUS:
             Debug_println("STATUS");
             pclink_ack(devno, cunit, 'A');
             get_device_status(devno, cunit, status);
             sio_status(packet);
             break;
-        case '?':       /* send hi-speed index */
+        case CMD::PCLINK_HSI:       /* send hi-speed index */
             Debug_println("HIGH SPEED INDEX");
             pclink_ack(devno, cunit, 'A');
             sio_high_speed();

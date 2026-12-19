@@ -61,7 +61,9 @@
 #endif
 
 #if CONFIG_INTELLIVOICE
-   #include "intellivoice_minty.h"
+   #include "ivoice.h"
+   #define IVOICE_ADDR_ALD   0x0080u
+   #define IVOICE_ADDR_FIFO  0x0081u
    #define IVOICE_BUF_SIZE    32
    extern ivoice_t intellivoice;
    volatile uint8_t ivoiceRead = 0;
@@ -196,25 +198,25 @@ void __time_critical_func(core1_main()) {
 #endif
 
 #if CONFIG_JLP
-            // cart.ramLo/ramHi/ramWindow are precomputed (init_cart(),
-            // config_jlp(), RunFujiConfig()) -- never recomputed here, to
-            // keep this branch's instruction count identical to the plain
-            // JLP-only check it replaces. On a FujiNet-capable board with no
-            // JLP game loaded, this claims only the mailbox range
-            // (FUJI_MB_ADDR_LO..HI) so the RP2040 stays reachable without
-            // shadowing game ROM mapped elsewhere in $8000-$9FFF (several
-            // built-in fingerprint configs and many .cfg files put ROM at
-            // $9000). Once a JLP game loads, JLPAccel/JLPFlash widen it back
-            // to the full $8000-$9FFF, same as upstream Minty.
-            if ( cart.ramWindow && (addrIn >= cart.ramLo) && (addrIn <= cart.ramHi) ) {
-
+            // Outside the RAM-window test: with JLPAccel off the window is
+            // narrower, and handle_jlp_request() must still see $8033.
+            if ( cart.JLPSupport ) {
+               if ((addrIn >= 0x8000) && (addrIn <= 0x9FFF)) {
                   // addrInCopy is to pass address to other core for JLP functions processing
-                  if ( cart.JLPSupport ) {
-                     addrInCopy = addrIn;
+                  addrInCopy = addrIn;
 #if PICO_RP2350
+                  // Tell core 0 to handle JLP request, this is needed because the JLP functions are not time critical and can be handled by core 0
+                  if ((addrIn >= 0x802D && addrIn <= 0x8034) || (addrIn >= 0x9F80 && addrIn <= 0x9FFE)) {
                      multicore_doorbell_set_other_core(0);
-#endif
                   }
+#endif
+               }
+            }
+
+            // The window is precomputed by update_ram_window() to keep this
+            // branch as short as Minty's JLP check. Without JLP it covers only
+            // the mailbox, so game ROM at e.g. $9000 is not shadowed.
+            if ( cart.ramWindow && (addrIn >= cart.ramLo) && (addrIn <= cart.ramHi) ) {
 
                   if ((cart.JLPFlash) && (addrIn == 0x8023)) {
                      dataOut = 0;
@@ -288,24 +290,10 @@ void __time_critical_func(core1_main()) {
                if (deviceAddress) {
 
 #if CONFIG_JLP
-                  // Same precomputed window as the read path above. Unlike
-                  // the check this replaces, falling outside the window no
-                  // longer skips mm_lookup() -- it used to be that once
-                  // cart.JLPSupport was set, the write side never consulted
-                  // mm_lookup() at all (the `} else {` below was paired with
-                  // `if (cart.JLPSupport)`, not with the window test), so a
-                  // JLP game's .cfg [memattr] RAM outside $8000-$9FFF was
-                  // silently unwritable. Now the window and mm_lookup() are
-                  // simple either/or, as they should be.
-                  //
-                  // KNOWN LIMITATION this reintroduces: mm_add_ram() (see
-                  // memory.c) packs [memattr] RAM into cart.RAM[] as
-                  // appended offsets starting at 0, the same array indices
-                  // the window branch addresses directly as addr-0x8000. A
-                  // .cfg combining `jlp = N` with a [memattr] line outside
-                  // the window would alias the two -- not exercised by any
-                  // known JLP title (they use JLP RAM exclusively), so left
-                  // as-is rather than reworking mm_add_ram()'s allocator.
+                  // Known limitation: mm_add_ram() packs [memattr] RAM into
+                  // cart.RAM[] from index 0, the same indices this window uses
+                  // as addr-0x8000, so `jlp` plus [memattr] RAM outside the
+                  // window would alias. No known JLP title does this.
                   if ( cart.ramWindow && (addrIn >= cart.ramLo) && (addrIn <= cart.ramHi) ) {
 
                      if ( cart.JLPSupport ) {
@@ -323,10 +311,7 @@ void __time_critical_func(core1_main()) {
                         }
                      }
 
-                     // RAM window write -- JLP RAM, or (when no JLP game is
-                     // loaded) the FujiNet mailbox. fujinet.c reads these
-                     // cells back byte-wide ((uint8_t)cart.RAM[...]), so no
-                     // masking is needed on this side.
+                     // JLP RAM or the mailbox; fujinet.c reads it byte-wide
                      cart.RAM[addrIn - 0x8000] = dataIn;
 
                   } else {
@@ -393,159 +378,155 @@ void __time_critical_func(handle_jlp_request)(void) {
    s16_op1 = s16_op2 = 0;
    u16_op1 = u16_op2 = 0;
 
-   if (cart.JLPSupport) {
+   pbc = addrInCopy;
 
-      pbc = addrInCopy;
+   switch(pbc) {
+
+      // switch off JLP RAM and accelerators
+      case 0x8034: {
+         if (cart.RAM[0x34] == 0x6A7A)
+            cart.JLPAccel = false;
+      }
+      break;
+
+      // switch on JLP RAM and accelerators
+      case 0x8033: {
+         if (cart.RAM[0x33] == 0x4A5A)
+            cart.JLPAccel = true;
+      break;
+      }
+   }
+
+   // JLPAccel may have just toggled
+   update_ram_window();
+
+   // handle JLP accelerator feature
+   if ( (cart.JLPAccel) && (pbc >= 0x9F80) && (pbc <= 0x9FFF) ) {
 
       switch(pbc) {
 
-         // switch off JLP RAM and accelerators
-         case 0x8034: {
-            if (cart.RAM[0x34] == 0x6A7A)
-               cart.JLPAccel = false;
+         // MPYSS: signed 16bit by signed 16bit multiply into 32bit result
+         case 0x9F80:
+         case 0x9F81: {
+            s16_op1 = cart.RAM[0x1F80];
+            s16_op2 = cart.RAM[0x1F81];
+            int32_t res = s16_op1 * s16_op2;
+            cart.RAM[0x1F8F] = (res) >> 16;
+            cart.RAM[0x1F8E] = (res & 0xffff);
+         }
+         break;
+         
+         // MPYSU: signed 16bit by unsigned 16bit multiply into 32bit result
+         case 0x9F82:
+         case 0x9F83: {
+            s16_op1 = cart.RAM[0x1F82];
+            u16_op2 = cart.RAM[0x1F83];
+            int32_t res = s16_op1 * u16_op2;
+            cart.RAM[0x1F8F] = (res) >> 16;
+            cart.RAM[0x1F8E] = (res & 0xffff);
          }
          break;
 
-         // switch on JLP RAM and accelerators
-         case 0x8033: {
-            if (cart.RAM[0x33] == 0x4A5A)
-               cart.JLPAccel = true;
+         // MPYUS: unsigned 16bit by signed 16bit multiply into 32bit result
+         case 0x9F84:
+         case 0x9F85: {
+            u16_op1 = cart.RAM[0x1F84];
+            s16_op2 = cart.RAM[0x1F85];
+            int32_t res = u16_op1 * s16_op2;
+            cart.RAM[0x1F8F] = (res) >> 16;
+            cart.RAM[0x1F8E] = (res & 0xffff);
+         }
+         break;
+         
+         // MPYUU: unsigned 16bit by unsigned 16bit multiply into 32bit result
+         case 0x9F86:
+         case 0x9F87: {
+            u16_op1 = cart.RAM[0x1F86];
+            u16_op2 = cart.RAM[0x1F87];
+            uint32_t res = u16_op1 * u16_op2;
+            cart.RAM[0x1F8F] = (res) >> 16;
+            cart.RAM[0x1F8E] = (res & 0xffff);
+         }
+         break;
+         
+         // DIVSS: signed 16bit by signed 16bit divide with remainder
+         case 0x9F88:
+         case 0x9F89: {
+            s16_op1 = cart.RAM[0x1F88];
+            s16_op2 = cart.RAM[0x1F89];
+            int16_t res = s16_op1 % s16_op2;
+            cart.RAM[0x1F8F] = res;
+            res = s16_op1 / s16_op2;
+            cart.RAM[0x1F8E] = res;
+         }
+         break;
+         
+         // DIVUU: unsigned 16bit by unsigned 16bit divide with remainder
+         case 0x9F8A:
+         case 0x9F8B: {
+            u16_op1 = cart.RAM[0x1F8A];
+            u16_op2 = cart.RAM[0x1F8B];
+            int16_t res = u16_op1 % u16_op2;
+            cart.RAM[0x1F8F] = res;
+            res = u16_op1 / u16_op2;
+            cart.RAM[0x1F8E] = res;
+         }
+         break;
+
+         // nondeterministic hardware random number generator
+         case 0x9FFE: {
+            cart.RAM[0x1FFE] = randarr[randidx++];
+            if (randidx == 4) {
+               randidx = 0;
+               randrefill = true;
+            }
+         }
+         break;
+
+         default:
+            break;
+      }
+   }
+   
+   // handle JLP flash feature
+   if ( (cart.JLPFlash) && (pbc >= 0x802D) && (pbc <= 0x802F) ) {
+
+      switch (pbc) {
+
+         // JF.wrcmd: copy JLP RAM to flash. Must write the value $C0DE.
+         case 0x802D: {
+            if (cart.RAM[0x2D] == 0xC0DE) {
+               cart.RAM[0x2D] = 0xFFFF;
+               writeFlash(JLP_ROW_NUMBER, JLP_RAM_ADDRESS);
+               cart.RAM[0x2D] = 0x0000;
+            }
+         }
+         break;
+
+         // JF.rdcmd: copy flash to JLP RAM. Must write the value $DEC0.
+         case 0x802E: {
+            if (cart.RAM[0x2E] == 0xDEC0) {
+               cart.RAM[0x2E] = 0xFFFF;
+               readFlash(JLP_ROW_NUMBER, JLP_RAM_ADDRESS);
+               cart.RAM[0x2E] = 0x0000;
+            }
+         }
+         break;
+
+         // JF.ercmd: erase flash sector. Must write the value $BEEF.
+         case 0x802F: {
+            if (cart.RAM[0x2F] == 0xBEEF) {
+               cart.RAM[0x2F] = 0xFFFF;
+               eraseFlash(JLP_ROW_NUMBER);
+               cart.RAM[0x2F] = 0x0000;
+            }
          break;
          }
+
+         default:
+            break;
       }
-
-      // JLPAccel may have just toggled above -- widen/narrow the RAM
-      // window the bus loop claims (see update_ram_window()) to match.
-      update_ram_window();
-
-      // handle JLP accelerator feature
-      if ( (cart.JLPAccel) && (pbc >= 0x9F80) && (pbc <= 0x9FFF) ) {
-
-         switch(pbc) {
-
-            // MPYSS: signed 16bit by signed 16bit multiply into 32bit result
-            case 0x9F80:
-            case 0x9F81: {
-               s16_op1 = cart.RAM[0x1F80];
-               s16_op2 = cart.RAM[0x1F81];
-               int32_t res = s16_op1 * s16_op2;
-               cart.RAM[0x1F8F] = (res) >> 16;
-               cart.RAM[0x1F8E] = (res & 0xffff);
-            }
-            break;
-            
-            // MPYSU: signed 16bit by unsigned 16bit multiply into 32bit result
-            case 0x9F82:
-            case 0x9F83: {
-               s16_op1 = cart.RAM[0x1F82];
-               u16_op2 = cart.RAM[0x1F83];
-               int32_t res = s16_op1 * u16_op2;
-               cart.RAM[0x1F8F] = (res) >> 16;
-               cart.RAM[0x1F8E] = (res & 0xffff);
-            }
-            break;
-
-            // MPYUS: unsigned 16bit by signed 16bit multiply into 32bit result
-            case 0x9F84:
-            case 0x9F85: {
-               u16_op1 = cart.RAM[0x1F84];
-               s16_op2 = cart.RAM[0x1F85];
-               int32_t res = u16_op1 * s16_op2;
-               cart.RAM[0x1F8F] = (res) >> 16;
-               cart.RAM[0x1F8E] = (res & 0xffff);
-            }
-            break;
-            
-            // MPYUU: unsigned 16bit by unsigned 16bit multiply into 32bit result
-            case 0x9F86:
-            case 0x9F87: {
-               u16_op1 = cart.RAM[0x1F86];
-               u16_op2 = cart.RAM[0x1F87];
-               uint32_t res = u16_op1 * u16_op2;
-               cart.RAM[0x1F8F] = (res) >> 16;
-               cart.RAM[0x1F8E] = (res & 0xffff);
-            }
-            break;
-            
-            // DIVSS: signed 16bit by signed 16bit divide with remainder
-            case 0x9F88:
-            case 0x9F89: {
-               s16_op1 = cart.RAM[0x1F88];
-               s16_op2 = cart.RAM[0x1F89];
-               int16_t res = s16_op1 % s16_op2;
-               cart.RAM[0x1F8F] = res;
-               res = s16_op1 / s16_op2;
-               cart.RAM[0x1F8E] = res;
-            }
-            break;
-            
-            // DIVUU: unsigned 16bit by unsigned 16bit divide with remainder
-            case 0x9F8A:
-            case 0x9F8B: {
-               u16_op1 = cart.RAM[0x1F8A];
-               u16_op2 = cart.RAM[0x1F8B];
-               int16_t res = u16_op1 % u16_op2;
-               cart.RAM[0x1F8F] = res;
-               res = u16_op1 / u16_op2;
-               cart.RAM[0x1F8E] = res;
-            }
-            break;
-
-            // nondeterministic hardware random number generator
-            case 0x9FFE: {
-               cart.RAM[0x1FFE] = randarr[randidx++];
-               if (randidx == 4) {
-                  randidx = 0;
-                  randrefill = true;
-               }
-            }
-            break;
-
-            default:
-               break;
-         }
-      }
-      
-      // handle JLP flash feature
-      if ( (cart.JLPFlash) && (pbc >= 0x802D) && (pbc <= 0x802F) ) {
-
-         switch (pbc) {
-
-            // JF.wrcmd: copy JLP RAM to flash. Must write the value $C0DE.
-            case 0x802D: {
-               if (cart.RAM[0x2D] == 0xC0DE) {
-                  cart.RAM[0x2D] = 0xFFFF;
-                  writeFlash(JLP_ROW_NUMBER, JLP_RAM_ADDRESS);
-                  cart.RAM[0x2D] = 0x0000;
-               }
-            }
-            break;
-
-            // JF.rdcmd: copy flash to JLP RAM. Must write the value $DEC0.
-            case 0x802E: {
-               if (cart.RAM[0x2E] == 0xDEC0) {
-                  cart.RAM[0x2E] = 0xFFFF;
-                  readFlash(JLP_ROW_NUMBER, JLP_RAM_ADDRESS);
-                  cart.RAM[0x2E] = 0x0000;
-               }
-            }
-            break;
-
-            // JF.ercmd: erase flash sector. Must write the value $BEEF.
-            case 0x802F: {
-               if (cart.RAM[0x2F] == 0xBEEF) {
-                  cart.RAM[0x2F] = 0xFFFF;
-                  eraseFlash(JLP_ROW_NUMBER);
-                  cart.RAM[0x2F] = 0x0000;
-               }
-            break;
-            }
-
-            default:
-               break;
-         }
-      }
-   }  // if cart.JLPsupport
+   }
 }
 #endif
 
@@ -570,6 +551,9 @@ void __time_critical_func(RunGame)() {
 #endif
 
    uint64_t resetTimeout = 0;
+#if CONFIG_FUJINET
+   uint64_t msyncLowTimeout = 0;
+#endif
 
    resetCart();              // start game !
 
@@ -600,7 +584,9 @@ void __time_critical_func(RunGame)() {
 #endif
 
 #if CONFIG_JLP && PICO_RP2040
-      handle_jlp_request();
+      if (cart.JLPSupport) {
+         handle_jlp_request();
+      }
 #endif
       
 #if CONFIG_JLP
@@ -612,12 +598,18 @@ void __time_critical_func(RunGame)() {
 #endif
 
 #if CONFIG_FUJINET
-      // Services the TinyUSB device stack and, at most once per call, one
-      // FujiNet mailbox transaction. Nothing else in this build pumps
-      // tud_task() once a cartridge is running (main.c's loop only does
-      // that in the no-cart-attached standalone mode) -- without this, the
-      // CDC link to the ESP32-S3 would never make progress while a game
-      // (including CONFIG itself) is live.
+      // console power-cycle = back to CONFIG (RESET button never drops MSYNC)
+      if (gpio_get(MSYNC) == 0) {
+         if (msyncLowTimeout == 0)
+            msyncLowTimeout = make_timeout_time_ms(250);
+         else if (get_absolute_time() >= msyncLowTimeout) {
+            watchdog_enable(1, 1);
+            while(1);
+         }
+      } else
+         msyncLowTimeout = 0;
+
+      // nothing else pumps tud_task() while a cartridge is running
       tud_task();
       fuji_mailbox_service();
 #endif
@@ -643,7 +635,11 @@ void Inty_cart_main() {
    gpio_set_dir(MSYNC, GPIO_IN);
    gpio_pull_down(MSYNC);
 
+#if CONFIG_FUJINET
+   fuji_wait_ms_pumped(800);   // keep USB alive for enumeration
+#else
    sleep_ms(800);
+#endif
 
    printf("Inty Pow-ON\n");
 
@@ -691,8 +687,7 @@ void Inty_cart_main() {
    fujibus_set_inbound_handler(dbc_inbound_handler);
    RunFujiConfig();
 #else
-   //  Run Minty game selection interface
-   RunLauncher();
+#error "CONFIG_FUJINET=OFF is unsupported: this fork removes Minty's launcher"
 #endif
 
    // Game selected and loaded => Run emulation

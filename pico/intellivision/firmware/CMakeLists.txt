@@ -26,6 +26,15 @@ set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
 # import board build options
 include(${CMAKE_SOURCE_DIR}/boards/${PICO_BOARD}.cmake)
 
+# Minty's launcher is removed, so CONFIG_FUJINET=OFF cannot build. A board
+# .cmake that declares it first still wins.
+option(CONFIG_FUJINET "Enable FujiNet mailbox" ON)
+
+# The mailbox link is USB CDC; fail here rather than at tusb.h.
+if(CONFIG_FUJINET AND NOT CONFIG_USB_DEVICE)
+   message(FATAL_ERROR "board ${PICO_BOARD} (${CMAKE_BUILD_TYPE}) sets CONFIG_USB_DEVICE=0, which CONFIG_FUJINET needs")
+endif()
+
 if(DEFINED ENV{PICO_SDK_PATH})
    include($ENV{PICO_SDK_PATH}/pico_sdk_init.cmake)
 else()
@@ -136,6 +145,12 @@ if(CONFIG_USB_DEVICE)
       ${CMAKE_CURRENT_LIST_DIR}/src/usb_tasks.c
       ${CMAKE_CURRENT_LIST_DIR}/src/usb_descriptors.c
    )
+
+   # 1200 baud on the CDC line reboots into BOOTSEL, which is how the
+   # ESP32-S3 reflashes us. The =1 is needed: pico_usb_reset defaults it off
+   # when tinyusb_device is linked directly, as here.
+   target_link_libraries(${PROJECT} pico_usb_reset)
+   target_compile_definitions(${PROJECT} PRIVATE PICO_ENABLE_USB_RESET_VIA_BAUD_RATE=1)
 endif()
 
 if(CONFIG_USB_DEVICE AND CONFIG_FLASH_FAT_STORAGE)
@@ -176,7 +191,6 @@ if(CONFIG_ECS_AUDIO OR CONFIG_INTELLIVOICE)
       ${CMAKE_CURRENT_LIST_DIR}/src/audio.c
       ${CMAKE_CURRENT_LIST_DIR}/src/emu2149.c
       ${CMAKE_CURRENT_LIST_DIR}/src/ivoice.c
-      ${CMAKE_CURRENT_LIST_DIR}/src/intellivoice_minty.c
    )
    target_link_libraries(${PROJECT} hardware_pwm)
 endif()
@@ -193,6 +207,7 @@ if(CONFIG_FUJINET)
       ${CMAKE_CURRENT_LIST_DIR}/src/fujibus_usb.c
       ${CMAKE_CURRENT_LIST_DIR}/src/fujinet.c
       ${CMAKE_CURRENT_LIST_DIR}/src/fujiboot.c
+      ${CMAKE_CURRENT_LIST_DIR}/src/bootmap.c
    )
 endif()
 
@@ -213,6 +228,7 @@ target_compile_definitions(${PROJECT} PRIVATE CONFIG_ECS_AUDIO=$<BOOL:${CONFIG_E
 target_compile_definitions(${PROJECT} PRIVATE CONFIG_INTELLIVOICE=$<BOOL:${CONFIG_INTELLIVOICE}>)
 target_compile_definitions(${PROJECT} PRIVATE CONFIG_FUJINET=$<BOOL:${CONFIG_FUJINET}>)
 target_compile_definitions(${PROJECT} PRIVATE "MAX_ROM_SIZE=${MAX_ROM_SIZE}")
+target_compile_definitions(${PROJECT} PRIVATE "MINTY_FW=1")
 
 # options to enable FatFS SD debug
 #target_compile_definitions(${PROJECT} PRIVATE "USE_PRINTF=1")
@@ -241,6 +257,10 @@ target_sources(${PROJECT} PUBLIC
 target_include_directories(${PROJECT} PUBLIC
    ${CMAKE_CURRENT_LIST_DIR}/include
 )
+
+# FujiNet CONFIG, the boot ROM, made into fujiconfigrom.h from pico/roms/
+include(${CMAKE_CURRENT_LIST_DIR}/../../common/cmake/fujicart_configrom.cmake)
+fujicart_configrom(${PROJECT} ROM config-intellivision.bin)
 
 ###
 

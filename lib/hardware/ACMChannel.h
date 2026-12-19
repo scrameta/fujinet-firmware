@@ -6,8 +6,11 @@
 #include "IOChannel.h"
 #include "RS232ChannelProtocol.h"
 
+#include <atomic>
+
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/stream_buffer.h>
 #include <usb/cdc_acm_host.h>
 
 class ACMChannel : public IOChannel, public RS232ChannelProtocol
@@ -18,9 +21,10 @@ private:
     uint16_t found_vid, found_pid, found_interface;
 
     cdc_acm_dev_hdl_t cdc_dev = NULL;
-    QueueHandle_t rxQueue;
+    StreamBufferHandle_t rxStream = nullptr;
+    std::atomic<size_t> _rxDropped{0};    // bytes lost to a full rxStream since last logged
     cdc_acm_uart_state_t _serial_state;
-    bool _dsr, _cts;
+    bool _dsr = true, _cts = false;
     cdc_acm_host_device_config_t dev_config = {};
 
     // FreeRTOS priority for the USB worker tasks; the owner may override it
@@ -36,6 +40,8 @@ private:
     // clean up); does not touch device_connected_sem.
     bool openDevice();
 
+    void setControlLines(bool dsr, bool cts);
+
 protected:
     void updateFIFO() override;
     size_t dataOut(const void *buffer, size_t length) override;
@@ -48,13 +54,9 @@ public:
     // next begin(), and is applied immediately if they are already running.
     void setServicePriority(UBaseType_t priority);
 
-    // Restrict newDevice() to a known VID/PID, e.g. the RP2040's own
-    // (0xCafe/0x4001 for fuji_intv with MSC removed) on boards where the far
-    // end of the link is a specific, soldered-down chip -- so a device in
-    // BOOTSEL/PICOBOOT mode (a different PID) or anything else stray on the
-    // bus can never be mistaken for the real link. Call before begin().
-    // Leave unset (default) for boards where the far end is any generic
-    // USB-serial adapter, e.g. plain rs232/drivewire.
+    // Restrict newDevice() to a VID and/or PID; 0 = don't check that field.
+    // VID 0xCafe alone matches every Minty board (PID varies with MSC) while
+    // still rejecting BOOTSEL mode (VID 0x2E8A). Call before begin().
     void setExpectedDevice(uint16_t vid, uint16_t pid) { _expected_vid = vid; _expected_pid = pid; }
 
     void flushOutput() override;

@@ -8,7 +8,6 @@
 #include "lz4.h"
 #include "../../include/debug.h"
 
-#include "media.h"
 #include "utils.h"
 
 
@@ -18,58 +17,32 @@ lynxDisk::lynxDisk()
     blockNum = 0;
 }
 
-// Destructor
 lynxDisk::~lynxDisk()
 {
-    if (_media != nullptr)
-    {
-        delete _media;
-        _media = nullptr;
-    }
+    unmount();
 }
 
 void lynxDisk::reset()
 {
     blockNum = INVALID_SECTOR_VALUE;
-
-    if (_media != nullptr)
-    {
-        _media->_media_last_block = INVALID_SECTOR_VALUE - 1;
-        _media->_media_controller_status = 0;
-    }
 }
 
-mediatype_t lynxDisk::mount(FILE *f, const char *filename, uint32_t disksize,
-                            disk_access_flags_t access_mode, mediatype_t disk_type)
+error_is_true lynxDisk::mount(fnFile *fileh, const char *filename, uint32_t /*disksize*/,
+                              disk_access_flags_t /*access_mode*/, fujiHost * /*host*/)
 {
-    mediatype_t mt = MEDIATYPE_UNKNOWN;
-
     Debug_printf("disk MOUNT %s\n", filename);
 
-    // Destroy any existing MediaType
-    if (_media != nullptr)
-    {
-        delete _media;
-        _media = nullptr;
-    }
+    unmount();
 
-    // Determine MediaType based on filename extension
-    if (disk_type == MEDIATYPE_UNKNOWN && filename != nullptr)
-        disk_type = MediaType::discover_mediatype(filename);
-
-    switch (disk_type)
+    _media = Media::open<LynxImage>(filename, fileh);
+    if (_media == nullptr)
     {
-    case MEDIATYPE_ROM:
-        _media = new MediaTypeROM();
-        mt = _media->mount(f, disksize);
-        device_active = true;
-        break;
-    default:
         device_active = false;
-        break;
+        RETURN_ERROR_AS_TRUE();
     }
 
-    return mt;
+    device_active = true;
+    RETURN_SUCCESS_AS_FALSE();
 }
 
 void lynxDisk::unmount()
@@ -78,21 +51,23 @@ void lynxDisk::unmount()
 
     if (_media != nullptr)
     {
-        _media->unmount();
+        _media->close();
+        _media.reset();
         device_active = false;
     }
 }
 
-error_is_true lynxDisk::write_blank(FILE *fileh, uint32_t numBlocks)
+error_is_true lynxDisk::write_blank(FILE *fileh, const NewDiskRequest &req)
 {
-    uint8_t buf[MEDIA_BLOCK_SIZE];
+    uint8_t buf[LYNX_IMAGE_BLOCK_SIZE];
 
     // clear the temporary buffer
-    memset(buf, 0x00, MEDIA_BLOCK_SIZE);
+    memset(buf, 0x00, LYNX_IMAGE_BLOCK_SIZE);
 
-    for (uint32_t b = 0; b < numBlocks; b++)
+    for (uint32_t b = 0; b < req.numBlocks; b++)
     {
-        fwrite(buf, 1, MEDIA_BLOCK_SIZE, fileh);
+        if (fwrite(buf, 1, LYNX_IMAGE_BLOCK_SIZE, fileh) != LYNX_IMAGE_BLOCK_SIZE)
+            RETURN_ERROR_AS_TRUE();
     }
 
     RETURN_SUCCESS_AS_FALSE();
@@ -100,22 +75,26 @@ error_is_true lynxDisk::write_blank(FILE *fileh, uint32_t numBlocks)
 
 void lynxDisk::read_block(uint32_t block)
 {
-    uint8_t compressed_block[MEDIA_BLOCK_SIZE*2];           // compressed data may be larger than blocksize
+    uint8_t compressed_block[LYNX_IMAGE_BLOCK_SIZE*2];           // compressed data may be larger than blocksize
     uint8_t compression_type;
 
     if (_media == nullptr) {
         Debug_println("lynxdisk::read_block - _media is null");
-        transaction_error();
+        SYSTEM_BUS.transaction_error();
         return;
     }
 
     blockNum = block;       // save the block (caching?)
 
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
+
     // Read the block
     Debug_printf("lynxdisk::read_block - block: %lu\n", block);
-    if (_media->read(block, nullptr)) {         // returns TRUE if error occurred
-        Debug_println("lynxdisk::read_block - media->read returned false");
-        transaction_error();
+    ByteBuffer data;
+    if (_media->readBlock(block, data).is_error()) {
+        Debug_println("lynxdisk::read_block - read failed");
+        SYSTEM_BUS.transaction_error();
+        return;
     }
 
     // Try compressing the block
@@ -123,74 +102,62 @@ void lynxDisk::read_block(uint32_t block)
     // first byte sent is the compression type field, followed by data, up to 1024 bytes
     //
     // LZ4LIB_API int LZ4_compress_default(const char* src, char* dst, int srcSize, int dstCapacity);
-    int c_size = LZ4_compress_default((const char *) _media->_media_blockbuff, (char *) &compressed_block[1], 1024, 1024);
+    int c_size = LZ4_compress_default((const char *) data.data(), (char *) &compressed_block[1], 1024, 1024);
 
     if ((c_size <= BLOCK_COMPRESS_CUTOFF) && (c_size > 0)) {
         Debug_printf("lynxdisk::read_block - sending compressed LZ4, size:%d\n", c_size);
         compressed_block[0] = BLOCK_LZ4;
-        transaction_put(compressed_block, c_size+1);
+        SYSTEM_BUS.transaction_send(compressed_block, c_size+1);
     }
     else {
         Debug_printf("lynxdisk::read_block - sending raw 1024 bytes, compressed size was: %d\n", c_size);
         compressed_block[0] = BLOCK_RAW;
-        memcpy(&compressed_block[1], _media->_media_blockbuff, MEDIA_BLOCK_SIZE);
-        transaction_put(&compressed_block, MEDIA_BLOCK_SIZE+1);
+        memcpy(&compressed_block[1], data.data(), LYNX_IMAGE_BLOCK_SIZE);
+        SYSTEM_BUS.transaction_send(&compressed_block, LYNX_IMAGE_BLOCK_SIZE+1);
     }
 }
 
 void lynxDisk::write_block(uint32_t block)
 {
     if (_media == nullptr) {
-        transaction_error();
+        SYSTEM_BUS.transaction_error();
         return;
     }
 
-    transaction_get(_media->_media_blockbuff, MEDIA_BLOCK_SIZE);
-    //memcpy(_media->_media_blockbuff, data, MEDIA_BLOCK_SIZE);
-    _media->write(block, false);
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
+    ByteBuffer data(LYNX_IMAGE_BLOCK_SIZE);
+    if (SYSTEM_BUS.transaction_get(data.data(), data.size()).is_error())
+    {
+        SYSTEM_BUS.transaction_error();
+        return;
+    }
 
-    Debug_printf("lynxdisk::write_block - block:%ld written\n", block);
+    error_is_true written = _media->writeBlock(block, data);
 
     blockNum = 0xFFFFFFFF;
-    _media->_media_last_block = 0xFFFFFFFE;
-    
-    transaction_complete();
-}
 
-void lynxDisk::comlynx_process()
-{
-    unsigned char c;
-    int32_t block;
-
- 
-     // Get the entire payload from Lynx
-    uint16_t len = comlynx_recv_length();
-    Debug_printf("lynxDisk::comlynx_process - len: %ld, ", (long int)len);
-
-    comlynx_recv_buffer(recvbuffer, len);
-    if (comlynx_recv_ck()) {
-        Debug_printf("checksum good\n");
-        comlynx_response_ack();        // good checksum
-    }
-    else {
-        Debug_printf(" checksum bad\n");
-        comlynx_response_nack();       // good checksum
+    if (written.is_error())
+    {
+        SYSTEM_BUS.transaction_error();
         return;
     }
+    Debug_printf("lynxdisk::write_block - block:%ld written\n", block);
+    SYSTEM_BUS.transaction_success();
+}
 
-    // get command
-    transaction_get(&c, sizeof(c));
-    Debug_printf("lynxDisk::comlynx_process - command: %02X\n", c);
+void lynxDisk::comlynx_process(const FujiLynxPacket &packet)
+{
+    Debug_printf("lynxDisk::comlynx_process - command: %02X\n", (uint8_t) packet.command());
 
-    switch (c)
+    switch (packet.command())
     {
-    case DISKCMD_READ:
-        transaction_get(&block, sizeof(block));
-        read_block(block);
+    case CMD::DISK_READ:
+        read_block(packet.param(0));
         break;
-    case DISKCMD_WRITE:
-        transaction_get(&block, sizeof(block));
-        write_block(block);
+    case CMD::DISK_WRITE:
+        write_block(packet.param(0));
+        break;
+    default:
         break;
     }
 }

@@ -16,14 +16,14 @@ protected:
     // RS232 THINGS
     uint8_t _buffer[40];
     void rs232_write(const std::optional<ByteBuffer>& data);
-    void rs232_status(FujiStatusReq reqType) override;
+    void rs232_status(FujiStatusReq reqType);
     void rs232_process(const FujiBusPacket &packet) override;
     void shutdown() override;
 
     printer_emu *_pptr = nullptr;
     FileSystem *_storage = nullptr;
 
-    time_t _last_ms;
+    time_t _last_ms = 0;
     uint8_t _lastaux1;
     uint8_t _lastaux2;
 
@@ -49,6 +49,7 @@ public:
         PRINTER_PNG,
         PRINTER_HTML,
         PRINTER_HTML_ATASCII,
+        PRINTER_HEATHKIT_H25,
         PRINTER_INVALID
     };
 
@@ -72,7 +73,8 @@ public:
         "Okimate 10",
         "GRANTIC",
         "HTML printer",
-        "HTML ATASCII printer"
+        "HTML ATASCII printer",
+        "Heathkit H-25"
     };
 
 

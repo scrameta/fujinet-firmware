@@ -1,0 +1,44 @@
+#include "IntellivisionROM.h"
+
+// Without a .cfg the cart maps a flat image only at the sizes the original
+// library came in, and refuses any other.
+constexpr size_t INTV_DEFAULT_MAP_SIZES[] = {
+    4_kB, 8_kB, 12_kB, 16_kB,
+    24_kB, 32_kB, 40_kB, 48_kB,
+};
+
+static bool has_default_map(size_t size)
+{
+    for (size_t mapSize : INTV_DEFAULT_MAP_SIZES)
+        if (size == mapSize)
+            return true;
+    return false;
+}
+
+// Any .int or .itv, or a .bin or .rom with a same-named .cfg mapper file
+// beside it. The image is 16-bit words, so its size is even; without a .cfg it
+// must also be a size the cart has a default map for. Without a host no .cfg
+// is looked for, so only .int and .itv are taken.
+error_is_true IntellivisionROM::attach()
+{
+    std::optional<std::string> extension = matchExtension(_path, extensions);
+    if (!extension.has_value())
+        RETURN_ERROR_AS_TRUE();
+
+    // Other consoles use .bin and .rom too, so only a .cfg makes one Intellivision
+    bool needsMapper = *extension == ".bin" || *extension == ".rom";
+
+    if (readMapperFile().is_error())
+        RETURN_ERROR_AS_TRUE();
+    bool hasMapper = _mapperInfo.has_value();
+    if (!hasMapper && needsMapper)
+        RETURN_ERROR_AS_TRUE();
+
+    if (readSize().is_error() || _size == 0 || _size % 2 != 0)
+        RETURN_ERROR_AS_TRUE();
+
+    if (!hasMapper && !has_default_map(_size))
+        RETURN_ERROR_AS_TRUE();
+
+    RETURN_SUCCESS_AS_FALSE();
+}

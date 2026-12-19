@@ -1,22 +1,17 @@
 #ifdef BUILD_ATARI
 
 #include "sio.h"
-
-#include "../../include/debug.h"
-
 #include "sio/sioFuji.h"
-#include "netstream.h"
+#include "sio/sioNetwork.h"
 #include "modem.h"
 #include "siocpm.h"
-
 #include "fnSystem.h"
 #include "fnConfig.h"
-#include "fnDNS.h"
 #include "led.h"
-#include "utils.h"
+#include "debug.h"
 
 #ifdef ESP_PLATFORM
-#define SIO_UART_DEVICE FN_UART_BUS
+#define SIO_UART_DEVICE PIN_BUS_UART
 #else /* !ESP_PLATFORM */
 #define SIO_UART_DEVICE Config.get_serial_port()
 #endif /* ESP_PLATFORM */
@@ -32,6 +27,11 @@ uint8_t sio_checksum(uint8_t *buf, unsigned short len)
         chk = ((chk + buf[i]) >> 8) + ((chk + buf[i]) & 0xff);
 
     return chk;
+}
+
+fujiDeviceID_t virtualDevice::id()
+{
+    return SYSTEM_BUS.fujiIDForDevice(this);
 }
 
 // SIO NAK
@@ -115,6 +115,14 @@ void systemBus::transaction_send(const void *data, size_t len, bool is_error)
     else
         _sio_complete();
 
+    // SpartaDOS X's own HSIO driver misses a data frame that follows
+    // COMPLETE straight away; a disk drive always leaves a gap here.
+    if (_sioBaud != SIO_SPEED::STANDARD)
+    {
+        SYSTEM_BUS.flushOutput();
+        fnSystem.delay_microseconds(DELAY_HSIO_DATA);
+    }
+
     // Write data frame
     SYSTEM_BUS.write(data, len);
     // Write checksum
@@ -132,7 +140,7 @@ void systemBus::transaction_send(const void *data, size_t len, bool is_error)
    len = length
    Returns TRUE on success, FALSE on error
 */
-success_is_true systemBus::transaction_get(void *data, size_t len)
+size_result_t systemBus::transaction_get(void *data, size_t len)
 {
     // Retrieve data frame from computer
     Debug_printf("<-SIO read %hu bytes\n", len);
@@ -140,11 +148,14 @@ success_is_true systemBus::transaction_get(void *data, size_t len)
     assert(_transaction_state == TRANS_STATE::WILL_GET);
     _transaction_state = TRANS_STATE::DID_GET;
 
-    if (_activeFrame->setDataLength(len).is_error())
-        RETURN_ERROR_AS_FALSE();
-    std::copy(_activeFrame->data()->begin(), _activeFrame->data()->end(),
-              static_cast<uint8_t *>(data));
-    RETURN_SUCCESS_AS_TRUE();
+    if (len)
+    {
+        if (_activeFrame->setDataLength(len).is_error())
+            RETURN_SIZE_ERROR();
+        std::copy(_activeFrame->data()->begin(), _activeFrame->data()->end(),
+                  static_cast<uint8_t *>(data));
+    }
+    RETURN_SIZE(len);
 }
 
 void systemBus::transaction_accept(transState_t expectMoreData)
@@ -255,25 +266,26 @@ void systemBus::_sio_process_cmd()
 #endif
 #ifdef PINMAP_MEGAXE
         if (_drivesDisabled
-            && tmpFrame.device() >= FUJI_DEVICEID_DISK
-            && tmpFrame.device() <= FUJI_DEVICEID_DISK_LAST)
+            && tmpFrame.device() >= FUJI_DEVICEID::DISK
+            && tmpFrame.device() <= FUJI_DEVICEID::DISK_LAST)
         {
             fnLedManager.set(eLed::LED_BUS, false);
             return;
         }
 #endif /* PINMAP_MEGAXE */
-        if (tmpFrame.device() == FUJI_DEVICEID_DISK && _fujiDev != nullptr && _fujiDev->boot_config)
+        if (tmpFrame.device() == FUJI_DEVICEID::DISK && _fujiDev != nullptr && _fujiDev->boot_config)
         {
-            _activeDev = &_fujiDev->bootdisk;
+            _activeDev = _fujiDev->FUJI_BOOTDISK;
 
             // Boot-priority logic: if enabled, ignore the first few
             // SIO status calls (of the 26 Atari sends) so a real D1:
             // can take over. Once status_waint_count expires, respond
             // normally; if disabled, respond immediately.
-            if (_activeDev->status_wait_count > 0 && tmpFrame.command() == DISKCMD_READ && _fujiDev->status_wait_enabled)
+            if (_activeDev->status_wait_count > 0 && tmpFrame.command() == CMD::DISK_READ && _fujiDev->status_wait_enabled)
             {
                 Debug_printf("Disabling CONFIG boot.\n");
                 _fujiDev->boot_config = false;
+                _activeDev->device_active = false;
                 return;
             }
             else
@@ -285,15 +297,15 @@ void systemBus::_sio_process_cmd()
         }
         else
         {
-            // Command FUJI_DEVICEID_TYPE3POLL is a Type3 poll - send it to every device that cares
-            if (tmpFrame.device() == FUJI_DEVICEID_TYPE3POLL)
+            // Command FUJI_DEVICEID::TYPE3POLL is a Type3 poll - send it to every device that cares
+            if (tmpFrame.device() == FUJI_DEVICEID::TYPE3POLL)
             {
                 Debug_println("SIO TYPE3 POLL");
                 for (auto devicep : _daisyChain)
                 {
                     if (devicep->listen_to_type3_polls)
                     {
-                        Debug_printf("Sending TYPE3 poll to dev %x\n", devicep->_devnum);
+                        Debug_printf("Sending TYPE3 poll to dev %x\n", devicep->id());
                         _activeDev = devicep;
                         // handle command
                         _activeDev->sio_process(tmpFrame);
@@ -304,15 +316,9 @@ void systemBus::_sio_process_cmd()
             {
                 // find device, ack and pass control
                 // or go back to WAIT
-                for (auto devicep : _daisyChain)
-                {
-                    if (tmpFrame.device() == devicep->_devnum)
-                    {
-                        _activeDev = devicep;
-                        // handle command
-                        _activeDev->sio_process(tmpFrame);
-                    }
-                }
+                _activeDev = _daisyChain.deviceWithFujiID(tmpFrame.device());
+                if (_activeDev)
+                    _activeDev->sio_process(tmpFrame);
             }
         }
     } // valid checksum
@@ -344,7 +350,7 @@ void systemBus::_sio_process_queue()
 {
 #ifdef ESP_PLATFORM
     sio_message_t msg;
-    if (xQueueReceive(qSioMessages, &msg, 0) == pdTRUE)
+    if (qSioMessages != nullptr && xQueueReceive(qSioMessages, &msg, 0) == pdTRUE)
     {
         switch (msg.message_id)
         {
@@ -495,11 +501,16 @@ void systemBus::service()
     }
 
     // Handle interrupts from network protocols
-    for (int i = 0; i < 8; i++)
+    bool hasUpdate = false;
+    for (int i = 0; i < 1; i++)
     {
-        if (_netDev[i] != nullptr)
-            _netDev[i]->sio_poll_interrupt();
+        if (_netDev[i] != nullptr && _netDev[i]->poll_interrupt())
+        {
+            hasUpdate = true;
+            break;
+        }
     }
+    set_proceed(!hasUpdate);
 }
 
 #ifdef ESP_PLATFORM
@@ -517,7 +528,7 @@ void systemBus::configureGPIO()
     fnSystem.set_pin_mode(PIN_CMD, gpio_mode_t::GPIO_MODE_INPUT);
     // configured by SerialSIO, not here
     // CKI PIN
-    fnSystem.set_pin_mode(PIN_CKI, gpio_mode_t::GPIO_MODE_OUTPUT_OD);
+    fnSystem.set_pin_mode(PIN_CKI, gpio_mode_t::GPIO_MODE_OUTPUT_OD, SystemManager::pull_updown_t::PULL_UP);
     fnSystem.digital_write(PIN_CKI, DIGI_HIGH);
     // CKO PIN
     fnSystem.set_pin_mode(PIN_CKO, gpio_mode_t::GPIO_MODE_INPUT);
@@ -578,75 +589,36 @@ void systemBus::setup()
 // Add device to SIO bus
 void systemBus::addDevice(virtualDevice *pDevice, fujiDeviceID_t device_id)
 {
-    if (device_id == FUJI_DEVICEID_FUJINET)
+    if (device_id == FUJI_DEVICEID::FUJINET)
     {
         _fujiDev = dynamic_cast<sioFuji*>(pDevice);
     }
-    else if (device_id == FUJI_DEVICEID_SERIAL)
+    else if (device_id == FUJI_DEVICEID::SERIAL)
     {
         _modemDev = (modem *)pDevice;
     }
-    else if (device_id >= FUJI_DEVICEID_NETWORK && device_id <= FUJI_DEVICEID_NETWORK_LAST)
+    else if (device_id >= FUJI_DEVICEID::NETWORK && device_id <= FUJI_DEVICEID::NETWORK_LAST)
     {
-        _netDev[device_id - FUJI_DEVICEID_NETWORK] = (sioNetwork *)pDevice;
+        _netDev[device_id - FUJI_DEVICEID::NETWORK] = (sioNetwork *)pDevice;
     }
-    else if (device_id == FUJI_DEVICEID_MIDI)
+    else if (device_id == FUJI_DEVICEID::MIDI)
     {
         _streamDev = (sioNetStream *)pDevice;
     }
-    else if (device_id == FUJI_DEVICEID_CASSETTE)
+    else if (device_id == FUJI_DEVICEID::CASSETTE)
     {
         _cassetteDev = (sioCassette *)pDevice;
     }
-    else if (device_id == FUJI_DEVICEID_CPM)
+    else if (device_id == FUJI_DEVICEID::CPM)
     {
         _cpmDev = (sioCPM *)pDevice;
     }
-    else if (device_id == FUJI_DEVICEID_PRINTER)
+    else if (device_id == FUJI_DEVICEID::PRINTER)
     {
-        _printerdev = (sioPrinter *)pDevice;
+        _printerDev = (sioPrinter *)pDevice;
     }
 
-    pDevice->_devnum = device_id;
-
-    _daisyChain.push_front(pDevice);
-}
-
-// Removes device from the SIO bus.
-// Note that the destructor is called on the device!
-void systemBus::remDevice(virtualDevice *p)
-{
-    _daisyChain.remove(p);
-}
-
-// Should avoid using this as it requires counting through the list
-int systemBus::numDevices()
-{
-    int i = 0;
-    __BEGIN_IGNORE_UNUSEDVARS
-    for (auto devicep : _daisyChain)
-        i++;
-    return i;
-    __END_IGNORE_UNUSEDVARS
-}
-
-void systemBus::changeDeviceId(virtualDevice *p, int device_id)
-{
-    for (auto devicep : _daisyChain)
-    {
-        if (devicep == p)
-            devicep->_devnum = (fujiDeviceID_t) device_id;
-    }
-}
-
-virtualDevice *systemBus::deviceById(fujiDeviceID_t device_id)
-{
-    for (auto devicep : _daisyChain)
-    {
-        if (devicep->_devnum == device_id)
-            return devicep;
-    }
-    return nullptr;
+    SystemBusBase::addDevice(pDevice, device_id);
 }
 
 // Give devices an opportunity to clean up before a reboot
@@ -846,6 +818,11 @@ void systemBus::sio_empty_ack()
         netsio_empty_sync();
     }
 }
+#else
+void systemBus::set_proceed(bool level)
+{
+    fnSystem.digital_write(PIN_PROC, level == true ? DIGI_HIGH : DIGI_LOW);
+}
 #endif
 
 void systemBus::setStreamHost(const char *hostname, int port)
@@ -1009,4 +986,10 @@ bool systemBus::commandAsserted()
     return false;
 #endif /* ESP_PLATFORM */
 }
+void systemBus::setFuji(fujiDevice *fuji)
+{
+    SystemBusBase::setFuji(fuji);
+    platformFuji = static_cast<sioFuji *>(theFuji);
+}
+
 #endif /* BUILD_ATARI */

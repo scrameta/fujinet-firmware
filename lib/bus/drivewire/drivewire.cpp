@@ -1,40 +1,22 @@
 #ifdef BUILD_COCO
 
-#include <queue>
-
 #include "drivewire.h"
 #include "drivewire/drivewireFuji.h"
-#include "drivewire/clock.h"
-
-#include "../../include/debug.h"
-
-#include "modem.h"
-#include "cassette.h"
-#include "printer.h"
-#include "network.h"
-#include "../../lib/device/drivewire/cpm.h"
-
-#include "fnSystem.h"
-#include "fnConfig.h"
+#include "drivewire/drivewireClock.h"
+#include "drivewire/cpm.h"
+#include "NDevice.h"
 #include "fnWiFi.h"
-#include "fnDNS.h"
 #include "led.h"
-#include "utils.h"
+#include "debug.h"
 
-#ifdef ESP_PLATFORM
-#include <freertos/queue.h>
-#include <freertos/task.h>
-#endif
-
-#include "../../include/pinmap.h"
-#include "../../include/debug.h"
+#include <queue>
 
 #ifdef ESP_PLATFORM
 static QueueHandle_t drivewire_evt_queue = NULL;
 #endif
 
 #ifdef ESP_PLATFORM
-#define DW_UART_DEVICE FN_UART_BUS
+#define DW_UART_DEVICE PIN_BUS_UART
 #else /* !ESP_PLATFORM */
 #define DW_UART_DEVICE Config.get_serial_port()
 #endif /* ESP_PLATFORM */
@@ -105,8 +87,6 @@ static void drivewire_intr_task(void *arg)
 #endif /* ESP_PLATFORM */
 #endif /* ENABLE_DRIVEWIRE_INTR_TASK */
 
-// Helper functions outside the class defintions
-
 void systemBus::op_jeff()
 {
     _port->print("FUJINET");
@@ -122,8 +102,8 @@ void systemBus::op_reset()
     Debug_printv("op_reset()");
 
     // When a reset transaction occurs, set the mounted disk image to the CONFIG disk image.
-    platformFuji.boot_config = true;
-    platformFuji.insert_boot_device(Config.get_general_boot_mode(), MEDIATYPE_UNKNOWN, &platformFuji.bootdisk);
+    platformFuji->boot_config = true;
+    platformFuji->insert_boot_device(Config.get_general_boot_mode());
     if (pNamedObjFp != NULL)
     {
         fclose(pNamedObjFp);
@@ -135,11 +115,9 @@ void systemBus::op_readex()
 {
     drivewireDisk *d = nullptr;
     uint16_t c1 = 0, c2 = 0;
+    ByteBuffer blkbuf;
 
-    uint8_t *blk_buffer = sector_data;
-    uint16_t blk_size = MEDIA_BLOCK_SIZE;
-
-    uint8_t rc = DISK_CTRL_STATUS_CLEAR;
+    uint8_t rc = DRIVEWIRE_RESULT_OK;
 
     drive_num = _port->read();
 
@@ -173,9 +151,9 @@ void systemBus::op_readex()
             size_t bytesrd;
             Debug_printf("op_readex: open successful %s\r\n", szNamedMount);
 
-            memset(blk_buffer,0,MEDIA_BLOCK_SIZE);
-            bytesrd = fread(blk_buffer,1,MEDIA_BLOCK_SIZE,pNamedObjFp);
-            if (bytesrd!=MEDIA_BLOCK_SIZE || feof(pNamedObjFp))
+            blkbuf.assign(DRIVEWIRE_SECTOR_SIZE, 0);
+            bytesrd = fread(blkbuf.data(), 1, blkbuf.size(), pNamedObjFp);
+            if (bytesrd!=DRIVEWIRE_SECTOR_SIZE || feof(pNamedObjFp))
             {
                 Debug_printf("op_readex: closed named object %s\r\n",szNamedMount);
                 fclose(pNamedObjFp);
@@ -198,40 +176,25 @@ void systemBus::op_readex()
 
         Debug_printf("OP_READ: DRIVE %3u - SECTOR %8lu\n", drive_num, lsn);
 
-        if (theFuji->boot_config && drive_num == 0)
-            d = &theFuji->bootdisk;
-        else
-            d = &theFuji->get_disk(drive_num)->disk_dev;
-
+        d = theFuji->diskDrive<drivewireDisk>(drive_num);
         if (!d)
         {
             Debug_printv("Invalid drive #%3u", drive_num);
             rc = 0xF6;
         }
 
-        if (rc == DISK_CTRL_STATUS_CLEAR && !d->device_active && !bDragon)
+        if (rc == DRIVEWIRE_RESULT_OK && !d->device_active && !bDragon)
         {
             Debug_printv("Device not active.");
             rc = 0xF6;
         }
 
-        if (rc == DISK_CTRL_STATUS_CLEAR)
+        if (rc == DRIVEWIRE_RESULT_OK)
         {
-            bool use_media_buffer = true;
-            d->get_media_buffer(&blk_buffer, &blk_size);
-            if (blk_buffer == nullptr || blk_size == 0)
-            {
-                Debug_printv("No media buffer, using bus buffer.");
-                // no media buffer, use "bus buffer" with default block size
-                blk_buffer = sector_data;
-                blk_size = MEDIA_BLOCK_SIZE;
-                use_media_buffer = false;
-            }
-
             if (bDragon)
             {
                 Debug_printf("dragon read\n");
-                if (d->read(lsn, sector_data))
+                if (d->read(lsn, blkbuf).is_error())
                 {
                     Debug_printf("Read error\n");
                     _port->write(0xF4);
@@ -242,10 +205,9 @@ void systemBus::op_readex()
             }
             else
             {
-                Debug_printf("non-dragon read\n");
-                if (d->read(lsn, use_media_buffer ? nullptr : sector_data))
+                if (d->read(lsn, blkbuf).is_error())
                 {
-                    if (d->get_media_status() == 2)
+                    if (d->get_media_status() == drivewireDisk::DISK_STATUS_EOF)
                     {
                         Debug_printf("EOF\n");
                         rc = 211;
@@ -258,21 +220,21 @@ void systemBus::op_readex()
                 }
             }
         }
-        // send zeros on error
-        if (rc != DISK_CTRL_STATUS_CLEAR)
-            memset(blk_buffer, 0x00, blk_size);
+        // Send zeros on error
+        if (rc != DRIVEWIRE_RESULT_OK)
+            blkbuf.assign(DRIVEWIRE_SECTOR_SIZE, 0);
     }
     // send sector data
-    _port->write(blk_buffer, blk_size);
+    _port->write(blkbuf.data(), blkbuf.size());
 
     // receive checksum
     c1 = (_port->read()) << 8;
     c1 |= _port->read();
 
     // test checksum
-    if (rc == DISK_CTRL_STATUS_CLEAR)
+    if (rc == DRIVEWIRE_RESULT_OK)
     {
-        c2 = drivewire_checksum(blk_buffer, blk_size);
+        c2 = drivewire_checksum(blkbuf.data(), blkbuf.size());
 
         if (c1 != c2)
         {
@@ -290,6 +252,7 @@ void systemBus::op_write()
 {
     drivewireDisk *d = nullptr;
     uint16_t c1 = 0;
+    ByteBuffer blkbuf(DRIVEWIRE_SECTOR_SIZE);
 
     drive_num = _port->read();
 
@@ -297,9 +260,9 @@ void systemBus::op_write()
     lsn |= _port->read() << 8;
     lsn |= _port->read();
 
-    size_t s = _port->read(sector_data, MEDIA_BLOCK_SIZE);
+    size_t s = _port->read(blkbuf.data(), blkbuf.size());
 
-    if (s != MEDIA_BLOCK_SIZE)
+    if (s != DRIVEWIRE_SECTOR_SIZE)
     {
         Debug_printv("Insufficient # of bytes for write, total recvd: %u", s);
         _port->discardInput();
@@ -310,7 +273,7 @@ void systemBus::op_write()
     c1 = _port->read();
     c1 |= _port->read() << 8;
 
-    drivewire_checksum(sector_data, MEDIA_BLOCK_SIZE);
+    drivewire_checksum(blkbuf.data(), blkbuf.size());
 
     // if (c1 != c2)
     // {
@@ -321,7 +284,7 @@ void systemBus::op_write()
 
     Debug_printf("OP_WRITE DRIVE %3u - SECTOR %8lu\n", drive_num, lsn);
 
-    d = &theFuji->get_disk(drive_num)->disk_dev;
+    d = theFuji->diskDrive<drivewireDisk>(drive_num);
 
     if (!d)
     {
@@ -337,7 +300,7 @@ void systemBus::op_write()
         return;
     }
 
-    if (d->write(lsn, sector_data))
+    if (d->write(lsn, blkbuf).is_error())
     {
         Debug_print("Write error\n");
         _port->write(0xF5);
@@ -356,22 +319,23 @@ bool systemBus::_transaction_handle_command(const FujiDWPacket &packet, virtualD
     _activeFrame = &packet;
 
     if (packet.device() == OP::CLOCK)
-        cmd = FUJICMD_SEND_RESPONSE;
+        cmd = CMD::FUJI_SEND_RESPONSE;
 
     switch (cmd)
     {
-    case FUJICMD_DEVICE_READY:
+    case CMD::FUJI_DEVICE_READY:
         write(0x01); // yes, ready.
         return true;
 
-    case FUJICMD_SEND_ERROR:
+    case CMD::FUJI_SEND_ERROR:
         Debug_printf("drivewire device error = %s\n",
-                     device._errorCode == NDEV_STATUS::SUCCESS
-                     ? "NONE" : std::to_string(static_cast<int>(device._errorCode)).c_str());
-        write(static_cast<uint8_t>(device._errorCode));
+                     device.getErrorCode() == NDEV_STATUS::SUCCESS
+                     ? "NONE"
+                     : std::to_string(static_cast<int>(device.getErrorCode())).c_str());
+        write(static_cast<uint8_t>(device.getErrorCode()));
         return true;
 
-    case FUJICMD_SEND_RESPONSE:
+    case CMD::FUJI_SEND_RESPONSE:
         len = 0;
         if (packet.device() == OP::NET)
             len = packet.param(0);
@@ -382,7 +346,6 @@ bool systemBus::_transaction_handle_command(const FujiDWPacket &packet, virtualD
 
         write(_transaction_response.data(), _transaction_response.size());
         _transaction_response.clear();
-        _transaction_response.shrink_to_fit();
         return true;
 
     default:
@@ -396,10 +359,10 @@ void systemBus::op_fuji(dwOpcode_t opcode)
 {
     FujiDWPacket packet(opcode);
 
-    if (_transaction_handle_command(packet, platformFuji))
+    if (_transaction_handle_command(packet, *platformFuji))
         return;
 
-    platformFuji.processCommand(packet);
+    platformFuji->processCommand(packet);
 }
 
 void systemBus::op_cpm(dwOpcode_t opcode)
@@ -433,7 +396,7 @@ void systemBus::op_net(dwOpcode_t opcode)
         _netDev[packet.unit()] = new drivewireNetwork();
     }
 
-    if (_transaction_handle_command(packet, platformFuji))
+    if (_transaction_handle_command(packet, *platformFuji))
         return;
 
     // And pass control to it
@@ -487,6 +450,9 @@ void systemBus::op_serterm()
 
 void systemBus::op_dwinit()
 {
+    // The client's driver version byte follows. Left unread, it is taken for
+    // the next opcode, and op_unhandled() discards the command queued behind it.
+    _port->read();
     Debug_printv("OP_DWINIT - Sending feature byte 0x%02x", DWINIT_FEATURES);
 #define OS9 1
 #ifdef OS9
@@ -729,18 +695,14 @@ void systemBus::_drivewire_process_cmd()
     fnLedManager.set(eLed::LED_BUS, false);
 }
 
-// Look to see if we have any waiting messages and process them accordingly
 void systemBus::_drivewire_process_queue()
 {
 }
 
 /*
- Primary DRIVEWIRE serivce loop:
- * If MOTOR line asserted, hand DRIVEWIRE processing over to the TAPE device
- * If CMD line asserted, try reading CMD frame and sending it to appropriate device
- * If CMD line not asserted but MODEM is active, give it a chance to read incoming data
- * Throw out stray input on DRIVEWIRE if neither of the above two are true
+ Primary DRIVEWIRE service loop:
  * Give NETWORK devices an opportunity to signal available data
+ * If a command byte is waiting, process it
  */
 void systemBus::service()
 {
@@ -753,6 +715,9 @@ void systemBus::service()
         _usb_boot_priority = false;
     }
 #endif
+
+    if (_diskSwapRequested.exchange(false))
+        platformFuji->rotate_disks();
 
 #ifdef ESP_PLATFORM
     // Handle cassette play if MOTOR pin active.
@@ -781,7 +746,9 @@ void systemBus::service()
         }
         if (!isBoIP())
         {
-#ifdef ESP_PLATFORM
+#if FUJINET_OVER_USB
+            _serial.setCTS(hasUpdate); // drives RS-232 RTS
+#elif defined(ESP_PLATFORM)
             _serial.setDCD(!hasUpdate);
 #else /* ! ESP_PLATFORM */
             switch (Config.get_serial_proceed())
@@ -831,7 +798,7 @@ void systemBus::configureGPIO()
 
 #ifdef PIN_EPROM_A14
     // Start in DRIVEWIRE mode
-    // Set the initial buad rate based on which ROM image is selected by the A14/A15 dip switch on Rev000 or newer.
+    // Set the initial baud rate based on which ROM image is selected by the A14/A15 dip switch on Rev000 or newer.
     // If using an older Rev0 or Rev00 board, you will need to pull PIN_EPROM_A14 (IO36) up to 3.3V or 5V via a 10K
     // resistor to have it default to the previous default of 57600 baud otherwise they will both read as low and you
     // will get 38400 baud.
@@ -842,10 +809,16 @@ void systemBus::configureGPIO()
 
     return;
 }
+#endif /* ESP_PLATFORM */
 
-int systemBus::readBaudSwitch()
+int systemBus::readBaudConfig()
 {
-#ifdef PIN_EPROM_A14
+#ifdef ESP_PLATFORM
+
+#  ifdef FORCE_UART_BAUD
+    Debug_printv("FORCE_UART_BAUD set to %u", FORCE_UART_BAUD);
+    return FORCE_UART_BAUD;
+#  elif defined(PIN_EPROM_A14)
     if (fnSystem.digital_read(PIN_EPROM_A14) == DIGI_LOW
         && fnSystem.digital_read(PIN_EPROM_A15) == DIGI_LOW)
     {
@@ -868,14 +841,18 @@ int systemBus::readBaudSwitch()
     }
 
     bDragon = true;
-    Debug_printv("A14 and A15 High, (DRAGON) 38400 baud");
+    Debug_printv("A14 and A15 High, (DRAGON) 57600 baud");
 
-    return 57600; // Default or no switch
-#else             /* ! PIN_EPROM_A14 */
+    return 57600; // Dragon ROM image
+#  else             /* ! PIN_EPROM_A14 */
     return 921600;
-#endif /* PIN_EPROM_A14 */
-}
+#  endif /* FORCE_UART_BAUD / PIN_EPROM_A14 */
+
+#else /* !ESP_PLATFORM */
+    // FujiNet-PC specific
+    return Config.get_serial_baud();
 #endif /* ESP_PLATFORM */
+}
 
 // Setup DRIVEWIRE bus
 void systemBus::setup()
@@ -885,28 +862,10 @@ void systemBus::setup()
     drivewire_evt_queue = xQueueCreate(10, sizeof(uint32_t));
     bDragon = false;
 
-#ifdef CONFIG_IDF_TARGET_ESP32S3
-    // Configure UART to RP2040
-  #ifdef FORCE_UART_BAUD
-    Debug_printv("FORCE_UART_BAUD set to %u", FORCE_UART_BAUD);
-    _drivewireBaud = FORCE_UART_BAUD;
-  #else /* !FORCE_UART_BAUD */
-    _drivewireBaud = 115200;
-  #endif /* FORCE_UART_BAUD */
-
-#else /* ! CONFIG_IDF_TARGET_ESP32S3 */
     configureGPIO();
-  #ifdef FORCE_UART_BAUD
-    Debug_printv("FORCE_UART_BAUD set to %u",FORCE_UART_BAUD);
-    _drivewireBaud = FORCE_UART_BAUD;
-  #else /* !FORCE_UART_BAUD */
-    _drivewireBaud = readBaudSwitch();
-  #endif /* FORCE_UART_BAUD */
-#endif /* CONFIG_IDF_TARGET_ESP32S3 */
-#else /* !ESP_PLATFORM */
-    // FujiNet-PC specific
-    _drivewireBaud = Config.get_serial_baud();
-#endif /* !ESP_PLATFORM */
+#endif /* ESP_PLATFORM */
+
+    _drivewireBaud = readBaudConfig();
 
     if (Config.get_boip_enabled())
     {
@@ -928,8 +887,11 @@ void systemBus::setup()
                       .deviceID(DW_UART_DEVICE)
                       .readTimeout(500)
 #ifdef ESP_PLATFORM
-                          .txInverted(DW_UART_DEVICE == UART_NUM_2 && !bDragon)
-                          .rxInverted(DW_UART_DEVICE == UART_NUM_2)
+                      .dcdPin(PIN_RS232_DCD)
+#ifndef PINMAP_COCO_CENTIPEDE
+                      .txInverted(DW_UART_DEVICE == UART_NUM_2 && !bDragon)
+                      .rxInverted(DW_UART_DEVICE == UART_NUM_2)
+#endif /* PINMAP_COCO_CENTIPEDE */
 #endif /* ESP_PLATFORM */
                       );
 #endif /* FUJINET_OVER_USB */
@@ -977,8 +939,7 @@ void systemBus::shutdown()
     Debug_printf("All devices shut down.\n");
 }
 
-#ifdef PINMAP_FUJIVERSAL_DRIVEWIRE
-std::unique_ptr<FujiBusPacket> systemBus::readBusPacket(int first)
+std::unique_ptr<FujiBusPacket> systemBus::readFujiBusPacket(int first)
 {
     ByteBuffer packet;
     int count = 0;
@@ -1010,12 +971,12 @@ std::unique_ptr<FujiBusPacket> systemBus::readBusPacket(int first)
     return FujiBusPacket::fromSerialized(packet);
 }
 
-void systemBus::writeBusPacket(FujiBusPacket &packet)
+success_is_true systemBus::writeFujiBusPacket(FujiBusPacket &packet)
 {
     ByteBuffer encoded = packet.serialize();
     _port->write(encoded.data(), encoded.size());
+    RETURN_SUCCESS_AS_TRUE();
 }
-#endif /* PINMAP_FUJIVERSAL_DRIVEWIRE */
 
 void systemBus::transaction_accept(transState_t expectMoreData)
 {
@@ -1025,30 +986,33 @@ void systemBus::transaction_accept(transState_t expectMoreData)
 
 void systemBus::transaction_success()
 {
+    virtualDevice *fujiDev = dynamic_cast<virtualDevice *>(_activeDev);
+
     assert(_transaction_state == TRANS_STATE::NO_GET
            || _transaction_state == TRANS_STATE::DID_GET);
-    _activeDev->_errorCode = NDEV_STATUS::SUCCESS;
+    fujiDev->setErrorCode(NDEV_STATUS::SUCCESS);
     _transaction_response.clear();
-    _transaction_response.shrink_to_fit();
     _transaction_state = TRANS_STATE::INVALID;
 }
 
 void systemBus::transaction_error()
 {
-    _activeDev->_errorCode = NDEV_STATUS::GENERAL;
+    virtualDevice *fujiDev = dynamic_cast<virtualDevice *>(_activeDev);
+
+    fujiDev->setErrorCode(NDEV_STATUS::GENERAL);
     _transaction_state = TRANS_STATE::INVALID;
 }
 
-success_is_true systemBus::transaction_get(void *data, size_t len)
+size_result_t systemBus::transaction_get(void *data, size_t len)
 {
     assert(_transaction_state == TRANS_STATE::WILL_GET);
     _transaction_state = TRANS_STATE::DID_GET;
     _activeFrame->setDataLength(len);
     if (_activeFrame->data()->size() != len)
-        RETURN_ERROR_AS_FALSE();
+        RETURN_SIZE_ERROR();
     std::copy(_activeFrame->data()->begin(), _activeFrame->data()->end(),
               static_cast<uint8_t *>(data));
-    RETURN_SUCCESS_AS_TRUE();
+    RETURN_SIZE(len);
 }
 
 void systemBus::transaction_send(const void *data, size_t len, bool is_error)
@@ -1056,10 +1020,29 @@ void systemBus::transaction_send(const void *data, size_t len, bool is_error)
     assert(_transaction_state == TRANS_STATE::NO_GET);
     if (is_error)
         transaction_error();
+    else
+        dynamic_cast<virtualDevice *>(_activeDev)->setErrorCode(NDEV_STATUS::SUCCESS);
     _transaction_response.insert(_transaction_response.end(),
                                  static_cast<const uint8_t *>(data),
                                  static_cast<const uint8_t *>(data) + len);
     _transaction_state = TRANS_STATE::INVALID;
+}
+
+fujiDeviceID_t systemBus::fujiIDForDevice(FujiDiskDrive *device)
+{
+    for (uint8_t idx = 0; idx < MAX_DISK_DEVICES; idx++)
+    {
+        if (theFuji->diskDrive(idx) == device)
+            return FUJI_DEVICEID::DISK + idx;
+    }
+
+    return (fujiDeviceID_t) 0;
+}
+
+void systemBus::setFuji(fujiDevice *fuji)
+{
+    SystemBusBase::setFuji(fuji);
+    platformFuji = static_cast<drivewireFuji *>(theFuji);
 }
 
 #endif               /* BUILD_COCO */

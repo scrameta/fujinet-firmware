@@ -26,11 +26,12 @@ iecPrinter::~iecPrinter()
 }
 
 /**
- * Print from CP/M, which is one character...at...a...time...
+ * Print from CP/M, collected into records by the printer emulator.
  */
 void iecPrinter::print_from_cpm(uint8_t c)
 {
-    // TODO IMPLEMENT
+    _last_ms = fnSystem.millis();
+    _pptr->cpm_putc(c);
 }
 
 // Status
@@ -106,20 +107,9 @@ void iecPrinter::shutdown()
  */
 iecPrinter::printer_type iecPrinter::match_modelname(std::string model_name)
 {
-    const char *models[PRINTER_INVALID] =
-        {
-            "Commodore MPS-803",
-            "file printer (RAW)",
-            "file printer (TRIM)",
-            "file printer (ASCII)",
-            "Epson 80",
-            "Epson PrintShop",
-            "Okimate 10",
-            "HTML printer",
-            "HTML ATASCII printer"};
     int i;
     for (i = 0; i < PRINTER_INVALID; i++)
-        if (model_name.compare(models[i]) == 0)
+        if (model_name.compare(printer_model_str[i]) == 0)
             break;
 
     return (printer_type)i;

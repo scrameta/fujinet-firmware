@@ -2,6 +2,7 @@
 #define DRIVEWIREFUJI_H
 
 #include "fujiDevice.h"
+#include "CoCoROMFormats.h"
 
 #include "cassette.h"
 
@@ -17,11 +18,26 @@ private:
 protected:
     size_t set_additional_direntry_details(fsdir_entry_t *f, uint8_t *dest,
                                            uint8_t maxlen) override;
+    mediatype_t directoryMediaType(const char *filename) override {
+        return JoinedMediaFormats<drivewireDisk::Formats, CoCoROMFormats>::entryType(filename);
+    }
 
-    void new_disk();
+    std::unique_ptr<ROMMedia> openROM(const std::string &path, fnFile *fileh,
+                                      fujiHost &host) override
+    {
+        return CoCoROMFormats::open<ROMMedia>(path, fileh, &host);
+    }
+
+    void fujidev_copy_file(const FUJI_COMMAND_PACKET &packet) override;
+
     void random();
 
     void shutdown() override;
+
+    // -1 stops the base from blinking before the queued swap runs; rotate_disks() blinks.
+    int get_rotate_slot() override { return -1; }
+
+    std::string config_image() override;
 
 public:
     drivewireNetwork *network();
@@ -35,17 +51,14 @@ public:
     bool processCommand(const FujiDWPacket &packet) override;
     drivewireFuji();
 
-    void insert_boot_device(uint8_t image_id, mediatype_t disk_type,
-                            DISK_DEVICE *disk_dev) override;
+    success_is_true insert_boot_device(uint8_t image_id) override;
 
     // ============ Wrapped Fuji commands ============
-    std::optional<std::vector<uint8_t>> fujicore_read_app_key() override;
-    void fujicmd_open_app_key() override;
-    success_is_true fujicore_mount_disk_image_success(uint8_t deviceSlot,
-                                                      disk_access_flags_t access_mode) override;
+    ByteBuffer appkey_read() override;
+    void appkey_write(const FUJI_COMMAND_PACKET &packet) override;
 
+    // Called by the bus between transfers.
+    void rotate_disks();
 };
-
-extern drivewireFuji platformFuji;
 
 #endif // DRIVEWIREFUJI_H

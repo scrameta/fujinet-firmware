@@ -71,21 +71,21 @@ fujiError_t NetworkProtocolHTTP::set_channel_mode(netProtoHTTPChannelMode_t newM
 
     switch (newMode)
     {
-    case HTTP_CHANMODE_BODY:
+    case HTTP_CHANMODE::BODY:
         httpChannelMode = DATA;
         fileSize = bodySize;
         break;
-    case HTTP_CHANMODE_COLLECT_HEADERS:
+    case HTTP_CHANMODE::COLLECT_HEADERS:
         httpChannelMode = COLLECT_HEADERS;
         break;
-    case HTTP_CHANMODE_GET_HEADERS:
+    case HTTP_CHANMODE::GET_HEADERS:
         returned_header_cursor = 0;
         httpChannelMode = GET_HEADERS;
         break;
-    case HTTP_CHANMODE_SET_HEADERS:
+    case HTTP_CHANMODE::SET_HEADERS:
         httpChannelMode = SET_HEADERS;
         break;
-    case HTTP_CHANMODE_SET_POST_DATA:
+    case HTTP_CHANMODE::SET_POST_DATA:
         httpChannelMode = SEND_POST_DATA;
         break;
     default:
@@ -116,6 +116,7 @@ fujiError_t NetworkProtocolHTTP::open_file_handle()
         httpMethod = HTTP_METHOD::GET;
         break;
     case HTTP_METHOD::PUT:      // WRITE, filename resolve, ignored if not found.
+    case HTTP_METHOD::PUT_H:    // PUT with ability to set headers, no filename resolve
         httpMethod = HTTP_METHOD::PUT;
         break;
     case HTTP_METHOD::DELETE:   // DELETE with no headers
@@ -123,7 +124,6 @@ fujiError_t NetworkProtocolHTTP::open_file_handle()
         httpMethod = HTTP_METHOD::DELETE;
         break;
     case HTTP_METHOD::POST:     // POST can set headers, also no filename resolve
-    case HTTP_METHOD::PUT_H:    // PUT with ability to set headers, no filename resolve
         httpMethod = HTTP_METHOD::POST;
         break;
     default:
@@ -373,7 +373,7 @@ void NetworkProtocolHTTP::fserror_to_error()
         error = NDEV_STATUS::ACCESS_DENIED;
         break;
     case 400: // Bad request
-    case 406: // not acceptible
+    case 406: // not acceptable
     case 409:
     case 411:
     case 412:
@@ -427,14 +427,17 @@ fujiError_t NetworkProtocolHTTP::status_file(NetworkStatus *status)
     {
     case DATA:
     {
-        if (!fromInterrupt && resultCode == 0)
+        if (!fromInterrupt && resultCode == 0 && !_putBodyInDataMode)
         {
 #ifdef VERBOSE_PROTOCOL
             Debug_printf("calling http_transaction\r\n");
 #endif
             http_transaction();
         }
-        auto available = client->available();
+        // As in NetworkProtocolFS::status_file().
+        if (netproto_is_translation_enabled(translation_mode))
+            NetworkProtocol::status(status);
+        auto available = client->available() + receiveBuffer->size();
         status->connected = client->is_transaction_done() ? 0 : 1;
 
         if (available == 0 && client->is_transaction_done() && error == NDEV_STATUS::SUCCESS)
@@ -547,9 +550,18 @@ fujiError_t NetworkProtocolHTTP::close_file_handle()
 
     if (client != nullptr)
     {
-        if (httpMethod == HTTP_METHOD::PUT)
+        if (httpMethod == HTTP_METHOD::PUT && resultCode == 0)
             http_transaction();
         client->close();
+
+        // resultCode 0 means no transaction ever ran on this channel: the GET is
+        // deferred until the first read, so an opened-but-unread channel is normal.
+        // fserror_to_error() would map 0 to GENERAL and fail a clean close.
+        if (resultCode == 0)
+        {
+            error = NDEV_STATUS::SUCCESS;
+            return FUJI_ERROR::NONE;
+        }
         fserror_to_error();
     }
 
@@ -629,15 +641,8 @@ fujiError_t NetworkProtocolHTTP::write_file_handle_set_header(uint8_t *buf, unsi
     if (pos == std::string::npos)
         return FUJI_ERROR::UNSPECIFIED;
 
-#ifdef ESP_PLATFORM
-#ifdef VERBOSE_PROTOCOL
-    Debug_printf("NetworkProtocolHTTP::write_file_set_header(%s,%s)\r\n", incomingHeader.substr(0, pos).c_str(), incomingHeader.substr(pos + 2).c_str());
-#endif
-
-    client->set_header(incomingHeader.substr(0, pos).c_str(), incomingHeader.substr(pos + 2).c_str());
-#else // TODO merge
     std::string key(incomingHeader.substr(0, pos));
-    std::string val(incomingHeader.substr(pos + 2));
+    std::string val(incomingHeader.substr(pos + 1));
     util_string_trim(key);
     util_string_trim(val);
 
@@ -646,13 +651,12 @@ fujiError_t NetworkProtocolHTTP::write_file_handle_set_header(uint8_t *buf, unsi
 #endif
 
     client->set_header(key.c_str(), val.c_str());
-#endif
     return FUJI_ERROR::NONE;
 }
 
 fujiError_t NetworkProtocolHTTP::write_file_handle_send_post_data(uint8_t *buf, unsigned short len)
 {
-    if (httpMethod != HTTP_METHOD::POST)
+    if (httpMethod != HTTP_METHOD::POST && httpMethod != HTTP_METHOD::PUT)
     {
         error = NDEV_STATUS::INVALID_COMMAND;
         return FUJI_ERROR::UNSPECIFIED;
@@ -667,6 +671,7 @@ fujiError_t NetworkProtocolHTTP::write_file_handle_data(uint8_t *buf, unsigned s
     if (httpMethod == HTTP_METHOD::PUT)
     {
         postData += std::string((char *)buf, len);
+        _putBodyInDataMode = true;
         return FUJI_ERROR::NONE; // come back here later.
     }
 
@@ -935,7 +940,10 @@ size_t NetworkProtocolHTTP::available()
     switch (httpChannelMode)
     {
     case DATA:
-        avail = client->available() + receiveBuffer->size();
+        // As in NetworkProtocolFS::available(): what the next READ returns.
+        avail = receiveBuffer->size();
+        if (!avail)
+            avail = client->available();
         break;
     case SET_HEADERS:
     case COLLECT_HEADERS:

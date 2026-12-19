@@ -18,6 +18,8 @@ using namespace fujinet;
 
 #define HTTPCLIENT_WAIT_FOR_CONSUMER_TASK 20000 // 20s
 #define HTTPCLIENT_WAIT_FOR_HTTP_TASK 20000     // 20s
+// perform_subtask runs the TLS handshake; TLS 1.3 to an RSA server peaked at 4156 bytes (S3)
+#define HTTPCLIENT_SUBTASK_STACK 6144
 
 const char *webdav_depths[] = {"0", "1", "infinity"};
 
@@ -67,6 +69,7 @@ bool fnHttpClient::begin(const std::string &url)
     _buffer_total_read = 0;
     _transaction_begin = false;
     _transaction_done = false;
+    _subtask_exiting = false;
     _redirect_count = 0;
 
     esp_http_client_config_t cfg;
@@ -104,6 +107,11 @@ int fnHttpClient::available()
 #endif
         return 0;
     }
+
+    // No-body responses may still carry representation Content-Length metadata.
+    int status = esp_http_client_get_status_code(_handle);
+    if (status == 204 || status == 304)
+        return 0;
 
     int result = 0;
     int len = -1;
@@ -191,6 +199,10 @@ int fnHttpClient::read(uint8_t *dest_buffer, int dest_bufflen)
 
     while (bytes_copied < dest_bufflen)
     {
+        // The subtask nulls its own handle on the way out - notifying a dead one asserts
+        if (_taskh_subtask == nullptr)
+            return bytes_copied;
+
         // Let the HTTP process task know to fill the buffer
         // Debug_println("::read notifyGive");
         xTaskNotifyGive(_taskh_subtask);
@@ -205,7 +217,9 @@ int fnHttpClient::read(uint8_t *dest_buffer, int dest_bufflen)
             return -1;
         }
         // Debug_println("::read got notification");
-        if (_buffer_len <= 0)
+        // That was the exiting subtask, not a buffer fill - _buffer still holds the
+        // chunk we already copied, so going on would hand it back a second time
+        if (_subtask_exiting || _buffer_len <= 0)
         {
             // Debug_println("::read download done");
             return bytes_copied;
@@ -249,6 +263,10 @@ void fnHttpClient::_flush_response()
     _taskh_consumer = xTaskGetCurrentTaskHandle();
     do
     {
+        // The subtask nulls its own handle on the way out - notifying a dead one asserts
+        if (_taskh_subtask == nullptr)
+            break;
+
         // Let the HTTP process task know to fill the buffer
         // Debug_println("::flush_response notifyGive");
         xTaskNotifyGive(_taskh_subtask);
@@ -256,7 +274,7 @@ void fnHttpClient::_flush_response()
         // Debug_println("::flush_response notifyTake...");
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(HTTPCLIENT_WAIT_FOR_HTTP_TASK));
 
-    } while (!_transaction_done);
+    } while (!_transaction_done && !_subtask_exiting);
     // Debug_println("fnHttpClient::flush_response done");
 }
 
@@ -450,6 +468,9 @@ void fnHttpClient::_perform_subtask(void *param)
          If we didn't handle that event, then _perform() is waiting for a notification.
          Notify whichever of the two that they can continue.
         */
+        // Flag before notifying: this notification carries no new data, and read()
+        // has no other way to tell it apart from a buffer fill
+        parent->_subtask_exiting = true;
         xTaskNotifyGive(parent->_taskh_consumer);
     }
 
@@ -490,9 +511,25 @@ int fnHttpClient::_perform()
     // Handle the that HTTP task will use to notify us
     _taskh_consumer = xTaskGetCurrentTaskHandle();
 
+    // Clear here rather than in the subtask, so it's already false by the time we
+    // block below however late the subtask gets scheduled
+    _subtask_exiting = false;
+
     // Start a new task to perform the http client work
     _delete_subtask_if_running();
-    xTaskCreate(_perform_subtask, "perform_subtask", 4096, this, 5, &_taskh_subtask);
+    // Drop any notification an earlier subtask left behind, or the wait below takes it
+    ulTaskNotifyTake(pdTRUE, 0);
+    // Task stacks come from internal DRAM only, so this fails under internal-heap
+    // pressure. Unchecked, that surfaces 20s later as an indistinguishable timeout.
+    if (xTaskCreate(_perform_subtask, "perform_subtask", HTTPCLIENT_SUBTASK_STACK, this, 5,
+                    &_taskh_subtask) != pdPASS)
+    {
+        _taskh_subtask = nullptr;
+        Debug_printv("could not create perform_subtask (%d byte stack), free internal/total heap: %lu/%lu",
+                     HTTPCLIENT_SUBTASK_STACK, esp_get_free_internal_heap_size(),
+                     esp_get_free_heap_size());
+        return -1;
+    }
 #ifdef VERBOSE_HTTP
     // Debug_printf("%08lx _perform subtask created\r\n", fnSystem.millis());
 #endif
@@ -641,6 +678,31 @@ int fnHttpClient::PUT(const char *put_data, int put_datalen)
         esp_http_client_set_header(_handle, "Content-Type", "application/octet-stream");
     // esp_http_client_set_post_field() sets the content of the body of the transaction
     esp_http_client_set_post_field(_handle, put_data, put_datalen);
+
+    return _perform();
+}
+
+int fnHttpClient::PATCH(const char *patch_data, int patch_datalen)
+{
+#ifdef VERBOSE_HTTP
+    Debug_println("fnHttpClient::PATCH");
+#endif
+    if (_handle == nullptr || patch_data == nullptr || patch_datalen < 1)
+        return -1;
+
+    // Get rid of any pending data
+    _flush_response();
+
+    // Set method
+    esp_http_client_set_method(_handle, esp_http_client_method_t::HTTP_METHOD_PATCH);
+    // See if a content-type has been set and set a default one if not
+    // Call this before esp_http_client_set_post_field() otherwise that function will definitely set the content type to form
+    char *value = nullptr;
+    esp_http_client_get_header(_handle, "Content-Type", &value);
+    if (value == nullptr)
+        esp_http_client_set_header(_handle, "Content-Type", "application/octet-stream");
+    // esp_http_client_set_post_field() sets the content of the body of the transaction
+    esp_http_client_set_post_field(_handle, patch_data, patch_datalen);
 
     return _perform();
 }

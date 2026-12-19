@@ -6,8 +6,10 @@
 #endif
 
 #include <stdio.h>
+#include <vector>
 
 #include "fnFS.h"
+
 
 class FileSystemSDFAT : public FileSystem
 {
@@ -19,6 +21,11 @@ private:
 #endif
     uint64_t _card_capacity = 0;
 public:
+    FileSystemSDFAT() = default;
+    // Another handle on the mounted card, with its own directory listing
+    FileSystemSDFAT(const FileSystemSDFAT &card)
+        : FileSystem(card), _card_capacity(card._card_capacity) {}
+
 #ifdef ESP_PLATFORM
     success_is_true start();
 #else
@@ -29,7 +36,7 @@ public:
     fsType type() override { return FSTYPE_SDFAT; };
     const char * typestring() override { return type_to_string(FSTYPE_SDFAT); };
 
-    long filesize(const char *filepath) override;
+    file_size_t filesize(const char *filepath) override;
 
     FILE * file_open(const char* path, const char* mode = FILE_READ) override;
 #ifndef FNIO_IS_STDIO
@@ -47,12 +54,6 @@ public:
     success_is_true rmdir(const char* path) override;
     bool dir_exists(const char* path) override { return true; };
 
-    success_is_true dir_open(const char * path, const char *pattern, uint16_t diropts) override;
-    fsdir_entry *dir_read() override;
-    void dir_close() override;
-    uint16_t dir_tell() override;
-    success_is_true dir_seek(uint16_t) override;
-
     success_is_true create_path(const char *path);
     
     uint64_t card_size();
@@ -62,6 +63,11 @@ public:
 
     // TODO: make it part of base FileSystem class (similar to filesize)
     long mtime(const char *path);
+protected:
+    success_is_true fill_dircache(const char *path) override;
+    success_is_true ready_to_list() override { RETURN_SUCCESS_AS_TRUE(); }
+    // The card changes under it, so each open reads it afresh
+    bool keeps_listing() override { return false; }
 };
 
 extern FileSystemSDFAT fnSDFAT;

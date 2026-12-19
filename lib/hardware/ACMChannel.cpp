@@ -4,36 +4,19 @@
 
 #include <usb/usb_host.h>
 
+#include "fnUsbHost.h"
+
 #include "../../include/debug.h"
 
 #define TX_TIMEOUT_MS       (1000)
 
 #include <inttypes.h> // debug
 #include <esp_log.h>
+#include <esp_system.h>
 
 #define DEBUG_TAG "ACMChannel"
 
-#define MAX_FIFO_PAYLOAD 32
-typedef struct {
-    size_t length;
-    uint8_t data[MAX_FIFO_PAYLOAD];
-} FIFOPacket;
-
-static void usb_lib_task(void *arg)
-{
-    while (1) {
-        // Start handling system events
-        uint32_t event_flags;
-        usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
-        if (event_flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) {
-            ESP_ERROR_CHECK(usb_host_device_free_all());
-        }
-        if (event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) {
-            Debug_printv("USB: All devices freed");
-            // Continue handling USB events to allow device reconnection
-        }
-    }
-}
+#define RX_BUFFER_SIZE      (8 * 1024)
 
 static bool rxForwarder(const uint8_t *data, size_t length, void *arg)
 {
@@ -43,21 +26,13 @@ static bool rxForwarder(const uint8_t *data, size_t length, void *arg)
     return true;
 }
 
+// Never waits for room: the CDC driver task that calls this also completes
+// transmits, so blocking here would stall dataOut().
 void ACMChannel::dataReceived(const uint8_t *data, size_t length)
 {
-    size_t offset;
-    FIFOPacket pkt;
-    BaseType_t woken;
-
-
-    for (offset = 0; length; offset += pkt.length, length -= pkt.length)
-    {
-        pkt.length = std::min(length, (size_t) MAX_FIFO_PAYLOAD);
-        memcpy(pkt.data, data + offset, pkt.length);
-        xQueueSendFromISR(rxQueue, &pkt, &woken);
-    }
-
-    return;
+    size_t sent = xStreamBufferSend(rxStream, data, length, 0);
+    if (sent < length)
+        _rxDropped += length - sent;
 }
 
 static void eventForwarder(const cdc_acm_host_dev_event_data_t *event, void *user_ctx)
@@ -76,6 +51,7 @@ void ACMChannel::eventReceived(const cdc_acm_host_dev_event_data_t *event)
     case CDC_ACM_HOST_DEVICE_DISCONNECTED:
         Debug_printv("Device suddenly disconnected");
         ESP_ERROR_CHECK(cdc_acm_host_close(event->data.cdc_hdl));
+        cdc_dev = NULL;
         xSemaphoreGive(device_disconnected_sem);
         break;
     case CDC_ACM_HOST_SERIAL_STATE:
@@ -108,8 +84,8 @@ void ACMChannel::newDevice(usb_device_handle_t usb_dev)
         if (iad->bFunctionClass == USB_CLASS_COMM &&
             iad->bFunctionSubClass == USB_CDC_SUBCLASS_ACM)
         {
-            if ((_expected_vid || _expected_pid) &&
-                (dev_desc->idVendor != _expected_vid || dev_desc->idProduct != _expected_pid))
+            if ((_expected_vid && dev_desc->idVendor != _expected_vid) ||
+                (_expected_pid && dev_desc->idProduct != _expected_pid))
             {
                 ESP_LOGW(DEBUG_TAG, "Ignoring CDC-ACM device %04X:%04X, expected %04X:%04X",
                          dev_desc->idVendor, dev_desc->idProduct, _expected_vid, _expected_pid);
@@ -125,7 +101,7 @@ void ACMChannel::newDevice(usb_device_handle_t usb_dev)
     }
 }
 
-// FIXME - apparently it later ESP-DIF versions there's a `void *user_arg`
+// FIXME - newer ESP-IDF reportedly passes a `void *user_arg`; use it instead of this static.
 static ACMChannel *ndc_instance = nullptr;
 static void newDevForwarder(usb_device_handle_t usb_dev)
 {
@@ -141,12 +117,9 @@ bool ACMChannel::openDevice()
     if (err != ESP_OK)
         return false;
 
-    //cdc_acm_host_desc_print(cdc_dev);
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    // Test Line Coding commands: Get current line coding, change
-    // it 9600 7N1 and read again
-
+    // 9600 baud, 7 data bits, odd parity, 1.5 stop bits
     cdc_acm_line_coding_t line_coding;
     ESP_ERROR_CHECK(cdc_acm_host_line_coding_get(cdc_dev, &line_coding));
 
@@ -156,7 +129,7 @@ bool ACMChannel::openDevice()
     line_coding.bCharFormat = 1;
     ESP_ERROR_CHECK(cdc_acm_host_line_coding_set(cdc_dev, &line_coding));
     ESP_ERROR_CHECK(cdc_acm_host_line_coding_get(cdc_dev, &line_coding));
-    ESP_ERROR_CHECK(cdc_acm_host_set_control_line_state(cdc_dev, true, false));
+    ESP_ERROR_CHECK(cdc_acm_host_set_control_line_state(cdc_dev, _dsr, _cts));
     return true;
 }
 
@@ -177,26 +150,30 @@ static void reconnectTaskForwarder(void *arg)
 
 void ACMChannel::begin()
 {
-    rxQueue = xQueueCreate(1024 / MAX_FIFO_PAYLOAD, sizeof(FIFOPacket));
+    // The transport underpins the whole bus and begin() must not return without
+    // it; explicit checks instead of assert() so NDEBUG builds still stop here.
+    // A bulk buffer: PSRAM when the board has it.
+    rxStream = xStreamBufferCreateWithCaps(RX_BUFFER_SIZE, 1, MALLOC_CAP_SPIRAM);
+    if (rxStream == nullptr)
+        rxStream = xStreamBufferCreate(RX_BUFFER_SIZE, 1);
     device_disconnected_sem = xSemaphoreCreateBinary();
-    device_connected_sem = xSemaphoreCreateBinary();  // <-- new
-    assert(device_disconnected_sem);
-    assert(device_connected_sem);
+    device_connected_sem = xSemaphoreCreateBinary();
+    if (rxStream == nullptr || device_disconnected_sem == nullptr || device_connected_sem == nullptr)
+    {
+        Debug_printv("could not create ACM buffer/semaphores, free internal/total heap: %lu/%lu",
+                     esp_get_free_internal_heap_size(), esp_get_free_heap_size());
+        abort();
+    }
 
-    usb_host_config_t host_config = {};
-    host_config.skip_phy_setup = false;
-    host_config.intr_flags = ESP_INTR_FLAG_LEVEL1;
-    ESP_ERROR_CHECK(usb_host_install(&host_config));
-
-    BaseType_t task_created = xTaskCreate(usb_lib_task, "usb_lib", 4096,
-                                          xTaskGetCurrentTaskHandle(),
-                                          _service_priority, NULL);
-    assert(task_created == pdTRUE);
+    // False means something else already brought the host up -- on a
+    // Fujiversal board, PicoUpdater, which runs before the bus so it can
+    // flash the companion MCU while nothing else owns the port.
+    bool host_was_already_up = !usbHostEnsureInstalled(_service_priority);
 
     ndc_instance = this;
 
-    // Register the new-device callback before installing, so we don't miss
-    // devices that were already connected at boot
+    // Registered at install, so devices connected at boot are reported (unless the host was
+    // already up; see below).
     cdc_acm_host_driver_config_t driver_config = {};
     driver_config.driver_task_stack_size = 4096;
     driver_config.driver_task_priority = _service_priority;
@@ -212,6 +189,15 @@ void ACMChannel::begin()
     dev_config.event_cb = eventForwarder;
     dev_config.data_cb = rxForwarder;
 
+    if (host_was_already_up)
+    {
+        // NEW_DEV is never replayed, so a companion that enumerated under PicoUpdater has
+        // announced itself to nobody and the wait below would never end.
+        Debug_printv("USB host was already running -- recycling the root port "
+                     "so already-enumerated devices are re-announced");
+        usbHostRecycleRootPort();
+    }
+
     while (true) {
         // Wait for newDevCallback to find a CDC-ACM device
         xSemaphoreTake(device_connected_sem, portMAX_DELAY);
@@ -221,16 +207,12 @@ void ACMChannel::begin()
         break;
     }
 
-    // begin() only blocks for this first connection -- callers
-    // (systemBus::setup()) depend on it not returning until a device is
-    // actually up. From here on, keep watching for (re)connect events on a
-    // background task so a disconnect/replug (e.g. the RP2040 resetting)
-    // can recover without a full ESP32 reboot. Previously nothing ever
-    // consumed device_connected_sem again after this point, so a
-    // reattach was silently never noticed.
+    // systemBus::setup() needs begin() to block for the first device only; this task
+    // handles later replugs (e.g. the RP2040 resetting). Without it the bus still works.
     BaseType_t reconnect_task_created = xTaskCreate(reconnectTaskForwarder, "ACM-reconnect", 4096,
                                                      this, _service_priority, NULL);
-    assert(reconnect_task_created == pdTRUE);
+    if (reconnect_task_created != pdTRUE)
+        Debug_printv("could not create ACM-reconnect task, USB replug recovery disabled");
 
     return;
 }
@@ -241,25 +223,29 @@ void ACMChannel::end()
 
 void ACMChannel::updateFIFO()
 {
-    FIFOPacket pkt;
-    size_t old_len;
+    size_t avail;
 
-    while (xQueueReceive(rxQueue, &pkt, 0))
+    while ((avail = xStreamBufferBytesAvailable(rxStream)) > 0)
     {
-        old_len = _fifo.size();
-        _fifo.resize(old_len + pkt.length);
-        memcpy(&_fifo[old_len], pkt.data, pkt.length);
+        size_t old_len = _fifo.size();
+        _fifo.resize(old_len + avail);
+        _fifo.resize(old_len + xStreamBufferReceive(rxStream, &_fifo[old_len], avail, 0));
     }
 
-    return;
+    size_t dropped = _rxDropped.exchange(0);
+    if (dropped)
+        ESP_LOGE(DEBUG_TAG, "receive buffer full, dropped %u bytes", (unsigned) dropped);
 }
 
 size_t ACMChannel::dataOut(const void *buffer, size_t length)
 {
-    cdc_acm_host_data_tx_blocking(cdc_dev,
-                                  (const uint8_t *) buffer,
-                                  length,
-                                  TX_TIMEOUT_MS);
+    if (!cdc_dev)
+        return 0; // link down
+    if (cdc_acm_host_data_tx_blocking(cdc_dev,
+                                      (const uint8_t *) buffer,
+                                      length,
+                                      TX_TIMEOUT_MS) != ESP_OK)
+        return 0;
     return length;
 }
 
@@ -273,10 +259,20 @@ bool ACMChannel::getDTR()
     return _serial_state.bTxCarrier;
 }
 
+// Each change is a blocking control transfer, so send only changes.
+void ACMChannel::setControlLines(bool dsr, bool cts)
+{
+    if (dsr == _dsr && cts == _cts)
+        return;
+    _dsr = dsr;
+    _cts = cts;
+    if (cdc_dev && cdc_acm_host_set_control_line_state(cdc_dev, _dsr, _cts) != ESP_OK)
+        Debug_printv("control line update failed");
+}
+
 void ACMChannel::setDSR(bool state)
 {
-    _dsr = state;
-    cdc_acm_host_set_control_line_state(cdc_dev, _dsr, _cts);
+    setControlLines(state, _cts);
 }
 
 bool ACMChannel::getRTS()
@@ -286,8 +282,7 @@ bool ACMChannel::getRTS()
 
 void ACMChannel::setCTS(bool state)
 {
-    _cts = state;
-    cdc_acm_host_set_control_line_state(cdc_dev, _dsr, _cts);
+    setControlLines(_dsr, state);
 }
 
 bool ACMChannel::getDCD()

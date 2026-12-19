@@ -2,14 +2,9 @@
 #define FUJIDEVICEMIXIN_H
 
 #include "bus.h"
+#include "fujiCommandID.h"
 
 #include <unordered_map>
-
-#ifdef FUJI_COMMAND_PACKET
-#define FUJI_MIXINS_ENABLED
-#endif
-
-#ifdef FUJI_MIXINS_ENABLED
 
 class FujiDeviceMixin;
 using FujiMixinCommandHandlers = std::unordered_map<
@@ -27,9 +22,9 @@ protected:
     virtual FujiMixinCommandHandlers commandHandlers() = 0;
 
 public:
-    bool recognizesCommand(const FUJI_COMMAND_PACKET &packet) {
+    bool recognizesCommand(fujiCommandID_t command) {
         auto handlers = commandHandlers();
-        return handlers.find(packet.command()) != handlers.end();
+        return handlers.find(command) != handlers.end();
     }
     virtual bool processCommand(const FUJI_COMMAND_PACKET &packet) {
         auto handlers = commandHandlers();
@@ -41,7 +36,5 @@ public:
         return true;
     }
 };
-
-#endif // FUJI_MIXINS_ENABLED
 
 #endif /* FUJIDEVICEMIXIN_H */

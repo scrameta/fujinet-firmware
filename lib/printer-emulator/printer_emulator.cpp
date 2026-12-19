@@ -1,12 +1,12 @@
 #include "printer_emulator.h"
 
 #include "../../include/debug.h"
+#include "../../include/atascii.h"
 
 #include "fsFlash.h"
 
 #define PRINTER_OUTFILE "/paper"
 
-// initialzie printer by creating an output file
 void printer_emu::initPrinter(FileSystem *fs)
 {
     _FS = fs;
@@ -16,15 +16,12 @@ void printer_emu::initPrinter(FileSystem *fs)
 // destructor must be specified for the base class even though it's virtual
 printer_emu::~printer_emu()
 {
-    //Debug_println("~printer_emu");
     if(_file != nullptr)
     {
         fclose(_file);
         _file = nullptr;
     }
 }
-
-// virtual void flushOutput(); // do this in pageEject
 
 // Copy contents of given file to the current printer output file
 // Assumes source file is in FLASH
@@ -58,12 +55,10 @@ size_t printer_emu::copy_file_to_output(const char *filename)
 
 size_t printer_emu::getOutputSize()
 {
-    if(_file != nullptr)
-        return FileSystem::filesize(_file);
+    file_size_t size = _file != nullptr ? FileSystem::filesize(_file) : _FS->filesize(PRINTER_OUTFILE);
+    size_t out = 0;
 
-    long result = _FS->filesize(PRINTER_OUTFILE);
-
-    return result == -1 ? 0 : result;
+    return size.to(&out).is_success() ? out : 0;
 }
 
 // All the work is done here in the derived classes. Open and close the output file before proceeding
@@ -80,8 +75,8 @@ bool printer_emu::process(uint8_t linelen, uint8_t aux1, uint8_t aux2)
     }
 
     // Open output file for appending
-    _file = _FS->file_open(PRINTER_OUTFILE, "rb+"); // This is supposed to open the file for writing at the end, but reading at the beginnig
-    fseek(_file, 0, SEEK_END); // Make sure we're at the end of the file for reading in case the emaulator code expects that
+    _file = _FS->file_open(PRINTER_OUTFILE, "rb+"); // "rb+", not append mode, so seeks work
+    fseek(_file, 0, SEEK_END); // Make sure we're at the end of the file in case the emulator code expects that
 
     bool result = process_buffer(linelen, aux1, aux2);
 
@@ -91,6 +86,24 @@ bool printer_emu::process(uint8_t linelen, uint8_t aux1, uint8_t aux2)
 
     is_printing=false;
     return result;
+}
+
+void printer_emu::cpm_putc(uint8_t character)
+{
+    buffer[_cpm_len++] = character;
+
+    if (character == 0x0D || character == 0x0A || character == ATASCII_EOL || _cpm_len == CPM_RECORD_LEN)
+        flush_cpm();
+}
+
+void printer_emu::flush_cpm()
+{
+    if (_cpm_len == 0)
+        return;
+
+    size_t len = _cpm_len;
+    _cpm_len = 0;
+    process(len, 0, 0);
 }
 
 // Closes the output file and provides an open read handle to it afterwards
@@ -103,6 +116,8 @@ FILE * printer_emu::closeOutputAndProvideReadHandle()
 // Closes the output file, giving the printer emulators a chance to provide closing output
 void printer_emu::closeOutput()
 {
+    flush_cpm();
+
     // Assume there's nothing to do if output hasn't been started
     if (_output_started == false)
         return;
@@ -123,13 +138,19 @@ void printer_emu::closeOutput()
     _output_started = false;
 }
 
+// Closes and deletes the output file on the filesystem the printer writes to (SD or flash)
+success_is_true printer_emu::removeOutput()
+{
+    closeOutput();
+    return _FS->remove(PRINTER_OUTFILE);
+}
+
 void printer_emu::restart_output()
 {
     _output_started = false;
     if(_file != nullptr)
         fclose(_file);
     _file = _FS->file_open(PRINTER_OUTFILE, "wb"); // This should create/truncate the file
-#ifdef DEBUG
     if (_file != nullptr)
     {
         Debug_println("Printer output file initialized");
@@ -142,5 +163,4 @@ void printer_emu::restart_output()
     {
         Debug_println("Error opening printer file");
     }
-#endif
 }

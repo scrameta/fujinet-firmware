@@ -28,16 +28,15 @@
 #include "fujiDeviceID.h"
 #include "fujiCommandID.h"
 #include "status_error_codes.h"
-#ifdef PINMAP_FUJIVERSAL_DRIVEWIRE
-#include "../rs232/FujiBusPacket.h"
+#include "FujiBusPacket.h"
 #include <deque>
-#endif
 
 #ifdef ESP32_PLATFORM
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #endif
 
+#include <atomic>
 #include <forward_list>
 #include <map>
 #include <cassert>
@@ -48,8 +47,7 @@
 #define DRIVEWIRE_BAUDRATE 57600
 
 #if !defined(ESP_PLATFORM) || \
-    (FN_UART_BUS == UART_NUM_1 && defined(PIN_UART1_RX)) ||     \
-    (FN_UART_BUS == UART_NUM_2 && defined(PIN_UART2_RX))
+    defined(PIN_UART1_RX) || defined(PIN_UART2_RX)
 #undef FUJINET_OVER_USB
 #else
 #define FUJINET_OVER_USB 1
@@ -72,12 +70,15 @@
 class drivewireModem;     // declare here so can reference it, but define in modem.h
 class drivewireFuji;      // declare here so can reference it, but define in fuji.h
 class systemBus;          // declare early so can be friend
-class drivewireNetwork;   // declare here so can reference it, but define in network.h
 class drivewireNetStream; // declare here so can reference it, but define in netstream.h
 class drivewireCassette;  // Cassette forward-declaration.
 class drivewireCPM;       // CPM device.
 class drivewirePrinter;   // Printer device
 class fujiDevice;
+class FujiDiskDrive;
+
+class NDevice;
+using drivewireNetwork = NDevice;
 
 class drivewireDevice
 {
@@ -85,9 +86,6 @@ class drivewireDevice
     friend fujiDevice;
 
 protected:
-    nDevStatus_t _errorCode;
-    fujiDeviceID_t _devnum;
-
     // Optional shutdown/reboot cleanup routine
     virtual void shutdown(){};
 
@@ -96,15 +94,30 @@ public:
      * @brief is device active (turned on?)
      */
     bool device_active = true;
-
-    fujiDeviceID_t id() { return _devnum; };
 };
 
 class virtualDevice : public drivewireDevice
 {
+protected:
+    nDevStatus_t _errorCode = NDEV_STATUS::SUCCESS;
+
 public:
     virtual bool processCommand(const FujiDWPacket &packet) = 0;
+    virtual nDevStatus_t getErrorCode() { return _errorCode; }
+    virtual void setErrorCode(nDevStatus_t err) { _errorCode = err; }
 };
+
+// The class FujiDiskDrive derives from on this bus
+using DiskDriveBase = drivewireDevice;
+class BlockMedia;
+using DiskDriveMedia = BlockMedia;
+class drivewireDisk;
+using PlatformDiskDrive = drivewireDisk;
+
+// A sector as OP_READ, OP_READEX, and OP_WRITE carry it.
+constexpr uint16_t DRIVEWIRE_SECTOR_SIZE = 256;
+// The result byte of a read that worked.
+constexpr uint8_t DRIVEWIRE_RESULT_OK = 0x00;
 
 enum drivewire_message : uint16_t
 {
@@ -133,9 +146,7 @@ private:
 #endif /* FUJINET_OVER_USB */
     BoIPChannel _becker;
 
-#ifdef PINMAP_FUJIVERSAL_DRIVEWIRE
     std::deque<uint8_t> _dbc_pushback;
-#endif
 
 #if FUJINET_OVER_USB
     // USB servicing runs boosted through the cold-boot WiFi association storm,
@@ -146,9 +157,6 @@ private:
     const FujiDWPacket *_activeFrame;
     drivewireDevice *_activeDev = nullptr;
     drivewireModem *_modemDev = nullptr;
-    drivewireFuji *_fujiDev = nullptr;
-    //drivewireNetwork *_netDev[8] = {nullptr};
-    drivewireNetStream *_streamDev = nullptr;
     drivewireCassette *_cassetteDev = nullptr;
     drivewireCPM *_cpmDev = nullptr;
     drivewirePrinter *_printerdev = nullptr;
@@ -162,10 +170,12 @@ private:
     void _drivewire_process_cmd();
     void _drivewire_process_queue();
 
+    std::atomic<bool> _diskSwapRequested{false};
+
 #ifdef ESP_PLATFORM
     void configureGPIO();
-    int readBaudSwitch();
 #endif /* ESP_PLATFORM */
+    int readBaudConfig();
 
     /**
      * @brief Current Baud Rate
@@ -181,11 +191,6 @@ private:
      * @brief Drive number (0-255)
      */
     uint8_t drive_num;
-
-    /**
-     * @brief Sector data (256 bytes)
-     */
-    uint8_t sector_data[MEDIA_BLOCK_SIZE];
 
     /**
      * @brief NOP command (do nothing)
@@ -217,7 +222,6 @@ private:
     void op_namedobj_mnt();
 
     size_t read(void *buffer, size_t length) {
-#ifdef PINMAP_FUJIVERSAL_DRIVEWIRE
         size_t n = 0;
         while (!_dbc_pushback.empty() && n < length) {
             ((uint8_t *)buffer)[n++] = _dbc_pushback.front();
@@ -226,9 +230,6 @@ private:
         if (n < length)
             n += _port->read((uint8_t *)buffer + n, length - n);
         return n;
-#else
-        return _port->read(buffer, length);
-#endif
     }
     int read() {
         uint8_t b;
@@ -237,11 +238,7 @@ private:
     size_t write(const void *buffer, size_t length) { return _port->write(buffer, length); }
     size_t write(int n) { return _port->write(n); }
     size_t available() {
-#ifdef PINMAP_FUJIVERSAL_DRIVEWIRE
         return _dbc_pushback.size() + _port->available();
-#else
-        return _port->available();
-#endif
     }
     void flushOutput() { _port->flushOutput(); }
 
@@ -253,17 +250,16 @@ public:
     void transaction_accept(transState_t expectMoreData) override;
     void transaction_success() override;
     void transaction_error() override;
-    success_is_true transaction_get(void *data, size_t len) override;
+    using SystemBusBase::transaction_get;
+    size_result_t transaction_get(void *data, size_t len) override;
     using SystemBusBase::transaction_send;
     void transaction_send(const void *data, size_t len, bool is_error=false) override;
 
-    bool shuttingDown = false;                                  // TRUE if we are in shutdown process
-    bool getShuttingDown() { return shuttingDown; };
     bool motorActive = false;
     bool isDragon() { return bDragon; }
 
     // When true, op_readex()'s named-object fallback opens /DGNLOBBY.DWL
-    // instead of /AUTOLOAD.DWL. Set via FUJICMD_SET_BOOT_MODE mode 2 on Dragon.
+    // instead of /AUTOLOAD.DWL. Set via CMD::FUJI_SET_BOOT_MODE mode 2 on Dragon.
     bool useLobbyDwl = false;
 
     drivewireCassette *getCassette() { return _cassetteDev; }
@@ -275,28 +271,8 @@ public:
     // I wish this codebase would make up its mind to use camel or snake casing.
     drivewireModem *get_modem() { return _modemDev; }
 
-#ifdef PINMAP_FUJIVERSAL_DRIVEWIRE
-    std::unique_ptr<FujiBusPacket> readBusPacket(int first = -1);
-    void writeBusPacket(FujiBusPacket &packet);
-
-    template<typename... Args>
-    std::unique_ptr<FujiBusPacket> sendCommand(fujiDeviceID_t device,
-                                               fujiCommandID_t command,
-                                               Args&&... args)
-    {
-        FujiBusPacket packet(device, command, std::forward<Args>(args)...);
-        writeBusPacket(packet);
-        return readBusPacket();
-    }
-
-    std::unique_ptr<FujiBusPacket> sendCommand(fujiDeviceID_t device,
-                                               fujiCommandID_t command,
-                                               void *buf, size_t len)
-    {
-        std::string data(reinterpret_cast<const char *>(buf), static_cast<size_t>(len));
-        return sendCommand(device, command, std::move(data));
-    }
-#endif /* PINMAP_FUJIVERSAL_DRIVEWIRE */
+    std::unique_ptr<FujiBusPacket> readFujiBusPacket(int first = -1) override;
+    success_is_true writeFujiBusPacket(FujiBusPacket &packet) override;
 
 #ifdef ESP32_PLATFORM
     QueueHandle_t qDrivewireMessages = nullptr;
@@ -312,8 +288,15 @@ public:
             _port = &_becker;
     }
 
-    // For compatibility with fujiDevice.cpp
-    void changeDeviceId(void *pDevice, int device_id) {};
+    // Queues a swap; service() performs it between requests.
+    void rotateDevices(const std::vector<FujiDiskDrive *> &disks, int amount) {
+        _diskSwapRequested = true;
+    }
+    fujiDeviceID_t fujiIDForDevice(FujiDiskDrive *device);
+
+    // theFuji under this platform's own type, so platform code needs no cast
+    drivewireFuji *platformFuji = nullptr;
+    void setFuji(fujiDevice *fuji) override;
 };
 
 extern systemBus SYSTEM_BUS;

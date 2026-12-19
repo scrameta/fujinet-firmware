@@ -1,38 +1,55 @@
 #ifndef DISK_H
 #define DISK_H
 
-#include "../disk.h"
-#include "bus.h"
-#include "media.h"
+#include "FujiDiskDrive.h"
+#include "mediatype.h"
+#include "MediaFormats.h"
+#include "disk/CoCoDSK.h"
+#include "disk/CoCoDMK.h"
+#include "disk/DragonVDK.h"
+#include "disk/CoCoCAS.h"
 
-class drivewireDisk : public drivewireDevice
+#include <memory>
+
+class drivewireDisk : public FujiDiskDrive
 {
+public:
+    using Formats = MediaFormats<MEDIATYPE_UNKNOWN,
+                                 MediaFormat<CoCoDSK, MEDIATYPE_DSK>,
+                                 MediaFormat<CoCoDMK, MEDIATYPE_DSK>,
+                                 MediaFormat<DragonVDK, MEDIATYPE_VDK>,
+                                 MediaFormat<CoCoCAS, MEDIATYPE_CAS>>;
+
 private:
-    MediaType *_media = nullptr;
+    uint8_t _status = DISK_STATUS_OK;
 
 public:
-    /**
-     * @brief Is this virtualDevice holding the virtual disk drive used to boot CONFIG?
-     */
-    bool is_config_device = false;
+    // What get_media_status() reports: a good read, one past the end, and no media.
+    static constexpr uint8_t DISK_STATUS_OK = 0;
+    static constexpr uint8_t DISK_STATUS_EOF = 2;
+    static constexpr uint8_t DISK_STATUS_NO_MEDIA = 3;
 
     drivewireDisk();
     ~drivewireDisk();
 
-    mediatype_t disktype() { return _media == nullptr ? MEDIATYPE_UNKNOWN : _media->_mediatype; };
-    mediatype_t mount(fnFile *f, const char *filename, uint32_t disksize,
-                      disk_access_flags_t access_mode,
-                      mediatype_t disk_type = MEDIATYPE_UNKNOWN);
-    void unmount();
+    bool isMounted() const override { return _media != nullptr; }
 
-    void set_media_host(fujiHost *host);
+    // host lets a format reopen the image, as CoCoDSK does for high scores; may be nullptr.
+    error_is_true mount(fnFile *fileh, const char *filename, uint32_t disksize,
+                        disk_access_flags_t access_mode, fujiHost *host = nullptr) override;
+    void unmount() override;
 
-    success_is_true write_blank(fnFile *f, uint8_t numDisks);
+    struct NewDiskRequest {
+        uint8_t numDisks;
+        uint8_t hostSlot;
+        uint8_t deviceSlot;
+        char filename[MAX_FILENAME_LEN];
+    } __attribute__((packed));
+    success_is_true write_blank(fnFile *f, const NewDiskRequest &req);
 
-    error_is_true read(uint32_t sector, uint8_t *buf);
-    error_is_true write(uint32_t sector, uint8_t *buf);
+    error_is_true read(uint32_t sector, ByteBuffer &data);
+    error_is_true write(uint32_t sector, const ByteBuffer &data);
 
-    void get_media_buffer(uint8_t **p_buffer, uint16_t *p_blk_size);
     uint8_t get_media_status();
 };
 

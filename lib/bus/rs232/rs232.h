@@ -4,6 +4,7 @@
 #include "bus.h"
 #include "UARTChannel.h"
 #include "ACMChannel.h"
+#include "PPIChannel.h"
 #include "FujiBusPacket.h"
 #include "BoIPChannel.h"
 #include "global_types.h"
@@ -13,29 +14,31 @@
 #include <freertos/queue.h>
 #endif /* ESP_PLATFORM */
 
-#include <forward_list>
+#include <map>
 
 #define RS232_BAUDRATE 115200
 
 #define FUJI_COMMAND_PACKET FujiBusPacket
 
-#if !defined(ESP_PLATFORM) || \
-    (FN_UART_BUS == UART_NUM_1 && defined(PIN_UART1_RX)) ||     \
-    (FN_UART_BUS == UART_NUM_2 && defined(PIN_UART2_RX))
+#if defined(ESP_PLATFORM) && defined(PIN_PPI_OBF)
+#define FUJINET_OVER_PPI 1
+#undef FUJINET_OVER_USB
+#elif !defined(ESP_PLATFORM) || \
+    defined(PIN_UART1_RX) || defined(PIN_UART2_RX)
 #undef FUJINET_OVER_USB
 #else
 #define FUJINET_OVER_USB 1
 #endif
 
-enum FujiStatusReq {
-    STATUS_NETWORK_CONNERR = 0,
-    STATUS_NETWORK_IP      = 1,
-    STATUS_NETWORK_NETMASK = 2,
-    STATUS_NETWORK_GATEWAY = 3,
-    STATUS_NETWORK_DNS     = 4,
+typedef enum class STATREQ {
+    CONNERR    = 0,
+    IP         = 1,
+    NETMASK    = 2,
+    GATEWAY    = 3,
+    DNS        = 4,
 
-    STATUS_MOUNT_TIME      = 1,
-};
+    MOUNT_TIME = 1,
+} FujiStatusReq;
 
 // helper functions
 uint8_t rs232_checksum(uint8_t *buf, unsigned short len);
@@ -47,7 +50,6 @@ class systemBus;      // declare early so can be friend
 class rs232Network;  // declare here so can reference it, but define in network.h
 class rs232NetStream; // declare here so can reference it, but define in netstream.h
 class rs232Cassette; // Cassette forward-declaration.
-class rs232CPM;      // CPM device.
 class rs232Printer;  // Printer device
 class fujiDevice;
 
@@ -57,15 +59,7 @@ class virtualDevice
     friend fujiDevice;
 
 protected:
-    fujiDeviceID_t _devnum;
-
     bool listen_to_type3_polls = false;
-
-    /**
-     * @brief All RS232 commands by convention should return a status command to return
-     * four bytes of status information to be put into DVSTAT ($02EA)
-     */
-    virtual void rs232_status(FujiStatusReq reqType) = 0;
 
     /**
      * @brief All RS232 devices repeatedly call this routine to fan out to other methods for each command.
@@ -81,12 +75,7 @@ public:
      * @brief get the RS232 device Number (1-255)
      * @return The device number registered for this device
      */
-    fujiDeviceID_t id() { return _devnum; };
-
-    /**
-     * @brief Is this virtualDevice holding the virtual disk drive used to boot CONFIG?
-     */
-    bool is_config_device = false;
+    fujiDeviceID_t id();
 
     /**
      * @brief is device active (turned on?)
@@ -98,6 +87,13 @@ public:
      */
     uint8_t status_wait_count = 5;
 };
+
+// The class FujiDiskDrive derives from on this bus
+using DiskDriveBase = virtualDevice;
+class BlockMedia;
+using DiskDriveMedia = BlockMedia;
+class rs232Disk;
+using PlatformDiskDrive = rs232Disk;
 
 enum rs232_message : uint16_t
 {
@@ -119,16 +115,13 @@ private:
     FujiBusPacket *_activePacket;
     size_t _activePacketDataPosition;
 
-    std::forward_list<virtualDevice *> _daisyChain;
-
     int _command_frame_counter = 0;
 
     virtualDevice *_activeDev = nullptr;
     rs232Modem *_modemDev = nullptr;
     rs232Fuji *_fujiDev = nullptr;
-    rs232Network *_netDev[8] = {nullptr};
+    std::map<uint8_t,rs232Network *> _netDev;
     rs232NetStream *_streamDev = nullptr;
-    rs232CPM *_cpmDev = nullptr;
     rs232Printer *_printerdev = nullptr;
 
     int _rs232Baud = RS232_BAUDRATE;
@@ -136,6 +129,9 @@ private:
     IOChannel *_port;
 #if FUJINET_OVER_USB
     ACMChannel _serial;
+    bool _usb_boot_priority = false;  // boosted until WiFi connects
+#elif FUJINET_OVER_PPI
+    PPIChannel _serial;
 #else /* ! FUJINET_OVER_USB */
     UARTChannel _serial;
 #endif /* FUJINET_OVER_USB */
@@ -149,11 +145,9 @@ public:
     void service();
     void shutdown();
 
-    int numDevices();
-    void addDevice(virtualDevice *pDevice, fujiDeviceID_t device_id);
-    void remDevice(virtualDevice *pDevice);
-    virtualDevice *deviceById(fujiDeviceID_t device_id);
-    void changeDeviceId(virtualDevice *pDevice, int device_id);
+    void addDevice(virtualDevice *pDevice, fujiDeviceID_t device_id) override;
+
+    bool isBoIP() { return _port == &_boip; }
 
     int getBaudrate();                                          // Gets current RS232 baud rate setting
     void setBaudrate(int baud);                                 // Sets RS232 to specific baud rate
@@ -161,40 +155,22 @@ public:
     void setStreamHost(const char *newhost, int port);             // Set new host/ip & port for NetStream
 
     rs232Printer *getPrinter() { return _printerdev; }
-    rs232CPM *getCPM() { return _cpmDev; }
 
 
-    bool shuttingDown = false;                                  // TRUE if we are in shutdown process
-    bool getShuttingDown() { return shuttingDown; };
+
+    std::string busEOL() override { return "\r\n"; }
 
     void transaction_accept(transState_t expectMoreData) override;
     void transaction_success() override;
     void transaction_error() override;
-    success_is_true transaction_get(void *data, size_t len) override;
+    using SystemBusBase::transaction_get;
+    size_result_t transaction_get(void *data, size_t len) override;
     using SystemBusBase::transaction_send;
     void transaction_send(const void *data, size_t len, bool is_error=false) override;
 
-    std::unique_ptr<FujiBusPacket> readBusPacket(int first=-1);
-    void writeBusPacket(FujiBusPacket &packet);
+    std::unique_ptr<FujiBusPacket> readFujiBusPacket(int first = -1) override;
+    success_is_true writeFujiBusPacket(FujiBusPacket &packet) override;
     void sendReplyPacket(fujiDeviceID_t source, bool ack, const void *data, size_t length);
-    template<typename... Args>
-    std::unique_ptr<FujiBusPacket> sendCommand(fujiDeviceID_t device,
-                                               fujiCommandID_t command,
-                                               Args&&... args)
-    {
-        FujiBusPacket packet(device, command, std::forward<Args>(args)...);
-        writeBusPacket(packet);
-        return readBusPacket();
-    }
-
-    // Convenience wrapper: raw buffer
-    std::unique_ptr<FujiBusPacket> sendCommand(fujiDeviceID_t device,
-                                               fujiCommandID_t command,
-                                               void *buf, size_t len)
-    {
-        std::string data(reinterpret_cast<const char*>(buf), static_cast<size_t>(len));
-        return sendCommand(device, command, std::move(data));
-    }
 };
 
 extern systemBus SYSTEM_BUS;

@@ -48,13 +48,15 @@ iwm_device_info_block_t iwmPrinter::create_dib_reply_packet()
 void iwmPrinter::iwm_open(const iwm_decoded_cmd_t &cmd)
 {
     Debug_printf("\nPrinter: Open\n");
-    SYSTEM_BUS.transaction_error(SP_ERR::NOERROR);
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
+    SYSTEM_BUS.transaction_success();
 }
 
 void iwmPrinter::iwm_close(const iwm_decoded_cmd_t &cmd)
 {
     Debug_printf("\nPrinter: Close\n");
-    SYSTEM_BUS.transaction_error(SP_ERR::NOERROR);
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
+    SYSTEM_BUS.transaction_success();
 }
 
 void iwmPrinter::iwm_write(const iwm_decoded_cmd_t &cmd)
@@ -63,7 +65,11 @@ void iwmPrinter::iwm_write(const iwm_decoded_cmd_t &cmd)
 
     ByteBuffer buffer(cmd.frame.char_rw.length, 0);
     SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
-    SYSTEM_BUS.transaction_get(buffer.data(), buffer.size());
+    if (SYSTEM_BUS.transaction_get(buffer.data(), buffer.size()).is_error())
+    {
+      SYSTEM_BUS.transaction_error();
+      return;
+    }
 
     size_t offset = 0;
     while (offset < buffer.size())
@@ -77,22 +83,16 @@ void iwmPrinter::iwm_write(const iwm_decoded_cmd_t &cmd)
     SYSTEM_BUS.transaction_success();
 
     _last_ms = fnSystem.millis();
-    SYSTEM_BUS.transaction_error(SP_ERR::NOERROR);
+    SYSTEM_BUS.transaction_success();
 }
 
 /**
- * Print from CP/M, which is one character...at...a...time...
+ * Print from CP/M, collected into records by the printer emulator.
  */
 void iwmPrinter::print_from_cpm(uint8_t c)
 {
-    _pptr->provideBuffer()[_llen++]=c;
-
-    if (c == 0x0D || c == 0x0a || _llen == 80)
-    {
-        _last_ms = fnSystem.millis();
-        _pptr->process(_llen, 0, 0);
-        _llen = 0;
-    }
+    _last_ms = fnSystem.millis();
+    _pptr->cpm_putc(c);
 }
 
 void iwmPrinter::set_printer_type(iwmPrinter::printer_type printer_type)
@@ -132,16 +132,9 @@ void iwmPrinter::set_printer_type(iwmPrinter::printer_type printer_type)
 
 iwmPrinter::printer_type iwmPrinter::match_modelname(std::string model_name)
 {
-    const char *models[PRINTER_INVALID] =
-        {
-            "file printer (RAW)",
-            "file printer (TRIM)",
-            "file printer (ASCII)",
-            "Epson 80",
-            "HTML printer"};
     int i;
     for (i = 0; i < PRINTER_INVALID; i++)
-        if (model_name.compare(models[i]) == 0)
+        if (model_name.compare(printer_model_str[i]) == 0)
             break;
 
     return (printer_type)i;

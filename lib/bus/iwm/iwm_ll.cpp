@@ -71,40 +71,38 @@ void IRAM_ATTR phi_isr_handler(void *arg)
         }
         else
         {
-          for (auto devicep : SYSTEM_BUS._daisyChain)
+          auto devicep = SYSTEM_BUS.deviceWithBusID(SYSTEM_BUS.command_packet.dest);
+          if (devicep != nullptr)
           {
-            if (SYSTEM_BUS.command_packet.dest == devicep->id())
-            {
-              smartport.iwm_ack_clr();
-              // look for CTRL command
-              //  Debug_printf("\nhello from ISR - looking for control command!");
+            smartport.iwm_ack_clr();
+            // look for CTRL command
+            //  Debug_printf("\nhello from ISR - looking for control command!");
 
-              if ((c == SP_CMD_WRITEBLOCK) ||
-                  (c == SP_CMD_CONTROL) ||
-                  (c == SP_CMD_WRITE))
+            if ((c == SP_CMD_WRITEBLOCK) ||
+                (c == SP_CMD_CONTROL) ||
+                (c == SP_CMD_WRITE))
+            {
+              // Debug_printf("\nhello from ISR - control command!");
+              if (smartport.req_wait_for_falling_timeout(5500))
               {
-                // Debug_printf("\nhello from ISR - control command!");
-                if (smartport.req_wait_for_falling_timeout(5500))
-                {
-                  Debug_printf("\nWRITE/CTRL received\nREQ timeout in ISR");
-                  return;
-                }
-                memset(smartport.packet_buffer, 0, sizeof(smartport.packet_buffer));
-                smartport.iwm_ack_set();
-                sp_command_mode = sp_cmd_state_t::rxdata;
-                // Debug_printf("\nWRITE/CTRL received\nACK set in ISR!");
+                smartport.isr_req_timeouts += 1;
+                return;
               }
-              else
-              {
-                sp_command_mode = sp_cmd_state_t::command;
-              }
+              memset(smartport.packet_buffer, 0, sizeof(smartport.packet_buffer));
+              smartport.iwm_ack_set();
+              sp_command_mode = sp_cmd_state_t::rxdata;
+              // Debug_printf("\nWRITE/CTRL received\nACK set in ISR!");
+            }
+            else
+            {
+              sp_command_mode = sp_cmd_state_t::command;
             }
           }
         }
       }
       else if (error == 2) // checksum error
       {
-        Debug_printf("\r\nISR Cmd Chksum error, calc %02x, pkt %02x", smartport.calc_checksum, smartport.pkt_checksum);
+        smartport.isr_cmd_checksum_errors += 1;
       }
       // initial Req timeout (error==1) and checksum (error==2) just fall through here and we try again next time
       smartport.spi_end();
@@ -118,10 +116,10 @@ void IRAM_ATTR phi_isr_handler(void *arg)
       }
       else if (error == 2) // checksum error
       {
-        Debug_printf("\r\nISR Data Packet Chksum error, calc %02x, pkt %02x command = %02x", smartport.calc_checksum, smartport.pkt_checksum,SYSTEM_BUS.command_packet.command & 0x0f);
+        smartport.isr_data_checksum_errors += 1;
         /*We sometimes get garbage data packets with control code 0 commands, accept them as-is and go on*/
         if((SYSTEM_BUS.command_packet.command == 0x84) && (SYSTEM_BUS.command_packet.data[19] == 0x80)) {
-          Debug_printf("\r\nIgnoring bad data packet");
+          smartport.isr_data_packets_ignored += 1;
           smartport.iwm_ack_clr();
           sp_command_mode = sp_cmd_state_t::command;
         }
@@ -137,13 +135,12 @@ void IRAM_ATTR phi_isr_handler(void *arg)
   // add extra condition here to stop edge case where on softsp, the disk is stepping inadvertantly when SP bus is
   // disabled. PH1 gets set low first, then PH3 follows a very short time after. We look for the interrupt on PH1 (33)
   // and then PH1 = 0 (going low) and PH3 = 1 (still high)
-  else if (diskii_xface.iwm_active_drive() && !((int_gpio_num == SP_PHI1 && _phases == 0b1000)))
+  else if (diskii_xface.iwm_active_drive()
+           && !((int_gpio_num == SP_PHI1 && _phases == 0b1000))
+           && IWM_ACTIVE_DISK2->move_head().is_success())
   {
-    if (IWM_ACTIVE_DISK2->move_head())
-    {
-      isrctr = isrctr + 1;
-      IWM_ACTIVE_DISK2->change_track(isrctr);
-    }
+    isrctr = isrctr + 1;
+    IWM_ACTIVE_DISK2->change_track(isrctr);
   }
 }
 
@@ -312,19 +309,35 @@ uint8_t iwm_ll::iwm_decode_byte(uint8_t *src, size_t src_size, unsigned int samp
   return byte;
 }
 
-size_t iwm_ll::iwm_decode_buffer(uint8_t *src, size_t src_size, unsigned int sample_frequency,
-                                 int timeout, uint8_t *dest, size_t *used)
+uint32_t iwm_ll::iwm_decode_bits(uint8_t *src, size_t src_size, unsigned int sample_frequency,
+                                 int timeout, uint8_t *dest, size_t dest_size)
 {
-  bool more_data = true;
+  const int spi_samples_per_cell = (CELL_US * sample_frequency) / MHZ;
+  const int half_samples = spi_samples_per_cell / 2;
+  const int timeout_samples = (sample_frequency * timeout) / MHZ;
   size_t offset = 0;
-  uint8_t *output;
+  uint32_t bitCount = 0;
+  int quiet = 0;
+  bool prev_level = true;
 
-
-  for (output = dest, offset = 0; more_data; output++)
-    *output = iwm_decode_byte(src, src_size, sample_frequency, timeout, &offset, &more_data);
-
-  *used = (offset + 7) / 8;
-  return output - dest;
+  memset(dest, 0, dest_size);
+  while (offset / 8 < src_size && bitCount < dest_size * 8 && quiet < timeout_samples) {
+    bool bit = false;
+    for (int idx = 0; idx < spi_samples_per_cell && offset / 8 < src_size; idx++) {
+      bool current_level = IWM_NEXT_BIT();
+      // An edge anywhere in the cell is a 1; resync to halfway through the cell
+      if (prev_level != current_level) {
+        bit = true;
+        idx = half_samples;
+      }
+      prev_level = current_level;
+    }
+    quiet = bit ? 0 : quiet + spi_samples_per_cell;
+    if (bit)
+      dest[bitCount / 8] |= 0x80 >> (bitCount % 8);
+    bitCount++;
+  }
+  return bitCount;
 }
 
 int IRAM_ATTR iwm_sp_ll::iwm_read_packet_spi(int packet_len)
@@ -385,10 +398,7 @@ int IRAM_ATTR iwm_sp_ll::iwm_read_packet_spi(uint8_t* buffer, int packet_len)
   // setup a timeout counter to wait for REQ response
   if (req_wait_for_rising_timeout(10000))
   { // timeout!
-#ifdef VERBOSE_IWM
-    // timeout
-    Debug_print("t");
-#endif
+    isr_req_timeouts += 1;
     iwm_extra_clr();
     return 1; // timeout waiting for REQ
   }
@@ -625,11 +635,6 @@ void iwm_sp_ll::setup_spi()
     assert(ret == ESP_OK);
     // connect peripheral to GPIO because RMT screwed it up
     esp_rom_gpio_connect_out_signal(PIN_SD_HOST_MOSI, spi_periph_signal[HSPI_HOST].spid_out, false, false);
-  }
-
-  if (smartport.spiMutex == NULL)
-  {
-    smartport.spiMutex = xSemaphoreCreateMutex();
   }
 
 }
@@ -897,11 +902,19 @@ void IRAM_ATTR iwm_diskii_ll::diskii_write_handler()
       item.length = (offset + d2w_buflen - d2w_position) % d2w_buflen;
     }
 
+    // ISR context: an item dropped by a full queue can never be freed, so check
+    // for space before allocating. Race-free - this ISR is the sole producer.
+    if (uxQueueMessagesWaitingFromISR(iwm_write_queue) >= IWM_WRITE_QUEUE_DEPTH)
+    {
+      iwm_write_drops += 1;
+      d2w_writing = false;
+      return;
+    }
+
     item.buffer = (decltype(item.buffer)) heap_caps_malloc(item.length, MALLOC_CAP_8BIT);
     if (!item.buffer)
     {
-      Debug_printf("\r\nDisk II unable to allocate buffer! %u %u %u",
-                   item.length, item.track_begin, item.track_end);
+      d2w_alloc_failures += 1;
     }
     else {
       size_t end1, end2;
@@ -920,7 +933,8 @@ void IRAM_ATTR iwm_diskii_ll::diskii_write_handler()
       {
         memcpy(&item.buffer[end1], d2w_buffer, end2);
       }
-      xQueueSendFromISR(iwm_write_queue, &item, &woken);
+      if (xQueueSendFromISR(iwm_write_queue, &item, &woken) != pdTRUE)
+        iwm_write_drops += 1; // unreachable after the space pre-check; buffer is lost
     }
     d2w_writing = false;
   }
@@ -943,7 +957,7 @@ void iwm_diskii_ll::start(uint8_t drive, bool write_protect)
       d2w_buflen = cspi_alloc_continuous(IWM_NUMBYTES_FOR_BITS(D2W_MAXBUF, d2w_buffer),
                                          D2W_CHUNK_SIZE, &d2w_buffer, &d2w_desc);
 #endif
-      if (d2w_desc) {
+      if (d2w_desc && iwm_write_queue != nullptr) {
         gpio_isr_handler_add(SP_WREQ, diskii_write_handler_forwarder, (void *) this);
         cspi_begin_continuous(smartport.spirx, d2w_desc);
         d2w_started = true;
@@ -1102,7 +1116,7 @@ size_t IRAM_ATTR iwm_diskii_ll::encode_rmt_bitstream(const void *src, size_t src
         outbit = window & 0x02;
       else
         {
-          const uint8_t MC3470[] = {0b01010000, 0b10110011, 0b01000010, 0b00000000, 0b10101101, 0b00000010, 0b01101000, 0b01000110, 0b00000001, 0b10010000, 0b00001000, 0b00111000, 0b00001000, 0b00100101, 0b10000100, 0b00001000, 0b10001000, 0b01100010, 0b10101000, 0b01101000, 0b10010000, 0b00100100, 0b00001011, 0b00110010, 0b11100000, 0b01000001, 0b10001010, 0b00000000, 0b11000001, 0b10001000, 0b10001000, 0b00000000};
+          static const DRAM_ATTR uint8_t MC3470[] = {0b01010000, 0b10110011, 0b01000010, 0b00000000, 0b10101101, 0b00000010, 0b01101000, 0b01000110, 0b00000001, 0b10010000, 0b00001000, 0b00111000, 0b00001000, 0b00100101, 0b10000100, 0b00001000, 0b10001000, 0b01100010, 0b10101000, 0b01101000, 0b10010000, 0b00100100, 0b00001011, 0b00110010, 0b11100000, 0b01000001, 0b10001010, 0b00000000, 0b11000001, 0b10001000, 0b10001000, 0b00000000};
 
           static int MC3470_byte_ctr;
           static int MC3470_bit_ctr;
@@ -1133,7 +1147,11 @@ void iwm_diskii_ll::setup_rmt()
 #endif
 
   // SPI continuous
-  iwm_write_queue = xQueueCreate(10, sizeof(iwm_write_data));
+  iwm_write_queue = xQueueCreate(IWM_WRITE_QUEUE_DEPTH, sizeof(iwm_write_data));
+  if (iwm_write_queue == nullptr)
+    // start() refuses to install the write ISR without it - Disk II writes disabled.
+    Debug_printv("could not create Disk II write queue, free internal/total heap: %lu/%lu",
+                 esp_get_free_internal_heap_size(), esp_get_free_heap_size());
 
   track_buffer = (uint8_t *)heap_caps_malloc(TRACK_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (track_buffer == NULL)

@@ -18,7 +18,7 @@ char * FileSystem::_make_fullpath(const char *path)
         // Build full path
         char *fullpath = (char *)malloc(MAX_PATHLEN);
         strlcpy(fullpath, _basepath, MAX_PATHLEN);
-        // Make sure there's a '/' separating the base from the give path
+        // Make sure there's a '/' separating the base from the given path
         if(path[0] != '/')
         {
             int l = strlen(fullpath);
@@ -26,7 +26,6 @@ char * FileSystem::_make_fullpath(const char *path)
             fullpath[l+1] = '\0';
         }
         strlcat(fullpath, path, MAX_PATHLEN);
-        //Debug_printf("_make_fullpath \"%s\" -> \"%s\"\r\n", path, fullpath);
 
         return fullpath;
     }
@@ -35,41 +34,41 @@ char * FileSystem::_make_fullpath(const char *path)
 
 
 // Returns size of open file
-long FileSystem::filesize(FILE *f)
+file_size_t FileSystem::filesize(FILE *f)
 {
     if (f == nullptr)
-        return -1;
+        return file_size_t(-1);
     long curr = ftell(f);
     fseek(f, 0, SEEK_END);
     long end = ftell(f);
     fseek(f, curr, SEEK_SET);
-    return end;
+    return file_size_t(end);
 }
 
 
 #ifndef FNIO_IS_STDIO
-long FileSystem::filesize(FileHandler *fh)
+file_size_t FileSystem::filesize(FileHandler *fh)
 {
     long curr = fh->tell();
     fh->seek(0, SEEK_END);
     long end = fh->tell();
     fh->seek(curr, SEEK_SET);
     Debug_printf("FileSystem::filesize from FileHandler returned %ld\r\n", end);
-    return end;
+    return file_size_t(end);
 }
 #endif
 
 // TODO: implement per filesystem
 // Returns size of file given path
-long FileSystem::filesize(const char *path)
+file_size_t FileSystem::filesize(const char *path)
 {
 #ifndef ESP_PLATFORM
     Debug_println("!!! TODO !!! FileSystem::filesize from path");
 #endif
     struct stat fstat;
     if( 0 == stat(path, &fstat))
-        return fstat.st_size;
-    return -1;
+        return file_size_t(fstat.st_size);
+    return file_size_t(-1);
 }
 
 const char * FileSystem::type_to_string(fsType type)
@@ -95,4 +94,47 @@ const char * FileSystem::type_to_string(fsType type)
         default:
             return "UNKNOWN FS TYPE";
     }
+}
+
+success_is_true FileSystem::dir_open(const char *path, const char *pattern, uint16_t diroptions)
+{
+    Debug_printf("FileSystem::dir_open(\"%s\", \"%s\", %u)\n", path ? path : "", pattern ? pattern : "", diroptions);
+
+    if (ready_to_list().is_error() || path == nullptr)
+        RETURN_ERROR_AS_FALSE();
+
+    if (!_dircache)
+    {
+        _dircache = std::make_unique<DirCache>();
+        if (!_dircache)
+            RETURN_ERROR_AS_FALSE();
+    }
+
+    if (keeps_listing() && _dircache->holds(path))
+    {
+        Debug_printf("Use directory cache\n");
+    }
+    else
+    {
+        Debug_printf("Fill directory cache\n");
+
+        _dircache->clear();
+
+        if (fill_dircache(path).is_error())
+        {
+            _dircache->clear();
+            RETURN_ERROR_AS_FALSE();
+        }
+
+        _dircache->set_path(path);
+    }
+
+    // Apply pattern matching filter and sort entries
+    return _dircache->apply_filter(pattern, diroptions);
+}
+
+void FileSystem::dir_close()
+{
+    if (_dircache && !keeps_listing())
+        _dircache->clear();
 }

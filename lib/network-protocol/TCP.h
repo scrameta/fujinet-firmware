@@ -37,7 +37,7 @@ public:
     fujiError_t close() override;
 
     /**
-     * @brief Read len bytes into rx_buf, If protocol times out, the buffer should be null padded to length.
+     * @brief Read up to len bytes into rx_buf: fewer if fewer have arrived, an error if none have.
      * @param len Number of bytes to read.
      * @return FUJI_ERROR::NONE on success, FUJI_ERROR::UNSPECIFIED on error
      */
@@ -107,6 +107,12 @@ protected:
     void status_client(NetworkStatus* status);
 
     size_t available() override;
+
+    // The connected client. TLS overrides these to use its own; none may wait for the peer.
+    virtual bool client_connected();
+    virtual size_t client_available();
+    virtual size_t client_read(uint8_t *buf, size_t size);
+    virtual size_t client_write(const uint8_t *buf, size_t size);
 };
 
 #endif /* NETWORKPROTOCOL_TCP */

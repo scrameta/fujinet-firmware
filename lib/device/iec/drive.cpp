@@ -1,24 +1,12 @@
 #ifdef BUILD_IEC
 
 #include "drive.h"
-
-#include <cstring>
-#include <sstream>
-#include <unordered_map>
-
-//#include "../../include/global_defines.h"
-#include "../../include/debug.h"
-#include "../../include/cbm_defines.h"
-
-#include "make_unique.h"
-
-#include "fujiDevice.h"
+#include "fnSystem.h"
 #include "fnFsSD.h"
-#include "led.h"
-#include "utils.h"
-#include "display.h"
-
+#include "IOChannel.h"
+#include "cbm_defines.h"
 #include "meat_media.h"
+#include "../meatloaf/device/fnfile.h"
 
 using namespace std;
 
@@ -162,7 +150,7 @@ iecChannelHandlerFile::iecChannelHandlerFile(iecDrive *drive, MStream *stream, i
 {
   m_stream = stream;
   m_fixLoadAddress = fixLoadAddress;
-  m_timeStart = esp_timer_get_time();
+  m_timeStart = GET_TIMESTAMP();
   m_byteCount = 0;
   m_transportTimeUS = 0;
 }
@@ -170,7 +158,7 @@ iecChannelHandlerFile::iecChannelHandlerFile(iecDrive *drive, MStream *stream, i
 
 iecChannelHandlerFile::~iecChannelHandlerFile()
 {
-  double seconds = (esp_timer_get_time()-m_timeStart) / 1000000.0;
+  double seconds = (GET_TIMESTAMP()-m_timeStart) / 1000000.0;
 
   if( m_stream->mode == std::ios_base::out && m_len>0 )
     writeBufferData();
@@ -204,9 +192,9 @@ uint8_t iecChannelHandlerFile::writeBufferData()
   */
     {
       Debug_printv("bufferSize[%d]", m_len);
-      uint64_t t = esp_timer_get_time();
+      uint64_t t = GET_TIMESTAMP();
       size_t n = m_stream->write(m_data, m_len);
-      m_transportTimeUS += (esp_timer_get_time()-t);
+      m_transportTimeUS += (GET_TIMESTAMP()-t);
       m_byteCount += n;
       if( n<m_len )
         {
@@ -240,9 +228,9 @@ uint8_t iecChannelHandlerFile::readBufferData()
 
       if( m_fixLoadAddress>=0 && m_stream->position()==0 )
         {
-          uint64_t t = esp_timer_get_time();
+          uint64_t t = GET_TIMESTAMP();
           m_len = m_stream->read(m_data, BUFFER_SIZE);
-          m_transportTimeUS += (esp_timer_get_time()-t);
+          m_transportTimeUS += (GET_TIMESTAMP()-t);
           if( m_len>=2 )
             {
               m_data[0] = (m_fixLoadAddress & 0x00FF);
@@ -256,9 +244,9 @@ uint8_t iecChannelHandlerFile::readBufferData()
       // try to fill buffer
       while( m_len<BUFFER_SIZE && !m_stream->eos() )
         {
-          uint64_t t = esp_timer_get_time();
+          uint64_t t = GET_TIMESTAMP();
           m_len += m_stream->read(m_data+m_len, BUFFER_SIZE-m_len);
-          m_transportTimeUS += (esp_timer_get_time()-t);
+          m_transportTimeUS += (GET_TIMESTAMP()-t);
         }
 
       m_byteCount += m_len;
@@ -349,7 +337,7 @@ uint8_t iecChannelHandlerDir::readBufferData()
       size_t n = std::min(16, (int) name.size());
       memcpy(m_data+8, name.data(), n);
       while( n<16 ) { m_data[8+n] = ' '; n++; }
-      sprintf((char *) m_data+24, "\" %02i 2A", m_drive->id());
+      snprintf((char *) m_data+24, BUFFER_SIZE-24, "\" %02i 2A", m_drive->id());
       m_len = 32;
       m_headerLine++;
     }
@@ -485,7 +473,7 @@ uint8_t iecChannelHandlerDir::readBufferData()
           if( m_dir->media_image.size() )
             strcpy((char *) m_data+4, "BLOCKS FREE.");
           else
-            sprintf((char *) m_data+4, CBM_DELETE CBM_DELETE "%sBYTES FREE.", mstr::formatBytes(m_dir->getAvailableSpace()).c_str());
+            snprintf((char *) m_data+4, BUFFER_SIZE-4, CBM_DELETE CBM_DELETE "%sBYTES FREE.", mstr::formatBytes(m_dir->getAvailableSpace()).c_str());
 #endif
           int n = 4+strlen((char *) m_data+4);
           while( n<29 ) m_data[n++]=' ';
@@ -504,9 +492,9 @@ uint8_t iecChannelHandlerDir::readBufferData()
 // -------------------------------------------------------------------------------------------------
 
 
-iecDrive::iecDrive(uint8_t devnum) : IECFileDevice(devnum)
+iecDrive::iecDrive(uint8_t devnum) : FujiDiskDrive(devnum)
 {
-  m_host = nullptr;
+  m_image = nullptr;
   m_cwd.reset( MFSOwner::File("/") );
   m_statusCode = ST_SPLASH;
   m_statusTrk  = 0;
@@ -544,7 +532,7 @@ bool iecDrive::open(uint8_t channel, const char *cname)
       bool ok = m_vdrive->openFile(channel, cname);
       Debug_printv("File opened on VDrive");
       setStatusCode(ok ? ST_OK : ST_VDRIVE);
-      m_timeStart = esp_timer_get_time();
+      m_timeStart = GET_TIMESTAMP();
       m_byteCount = 0;
       return ok;
     }
@@ -756,7 +744,7 @@ void iecDrive::close(uint8_t channel)
 #ifdef USE_VDRIVE
   if( m_vdrive!=nullptr )
     {
-      double seconds = (esp_timer_get_time()-m_timeStart) / 1000000.0;
+      double seconds = (GET_TIMESTAMP()-m_timeStart) / 1000000.0;
       m_vdrive->closeFile(channel);
       Debug_printv("File closed on VDrive");
       double cps = m_byteCount / seconds;
@@ -1007,10 +995,10 @@ void iecDrive::execute(const char *cmd, uint8_t cmdLen)
                     Debug_printv("Memory Read [%s]", code.c_str());
                     Debug_printv("address[%04X] size[%d]", address, size);
 
-                    uint8_t data[size] = { 0 };
-                    m_memory.read(address, data, size);
-                    setStatus((char *) data, size);
-                    Debug_printv("address[%04X] data[%s]", address, mstr::toHex(data, size).c_str());
+                    std::vector<uint8_t> data(size, 0);
+                    m_memory.read(address, data.data(), size);
+                    setStatus((char *) data.data(), size);
+                    Debug_printv("address[%04X] data[%s]", address, mstr::toHex(data.data(), size).c_str());
                 }
                 else if (command[2] == 'W') // M-W memory write
                 {
@@ -1159,7 +1147,7 @@ void iecDrive::execute(const char *cmd, uint8_t cmdLen)
               reset();
               return;
             }
-            else if (command[1] == 0xCA) // U{Shift-J}
+            else if (static_cast<uint8_t>(command[1]) == 0xCA) // U{Shift-J}
             {
               if ( command[2] == '+')
               {
@@ -1488,25 +1476,25 @@ void iecDrive::set_cwd(std::string path)
 
 /* Mount Disk
    We determine the type of image based on the filename extension.
-   If the disk_type value passed is not MEDIATYPE_UNKNOWN then that's used instead.
-   Return value is MEDIATYPE_UNKNOWN in case of failure.
 */
-mediatype_t iecDrive::mount(FILE *f, const char *filename, uint32_t disksize,
-                            disk_access_flags_t access_mode, mediatype_t disk_type)
+error_is_true iecDrive::mount(fnFile *fileh, const char *filename, uint32_t disksize,
+                              disk_access_flags_t access_mode, fujiHost * /*host*/)
 {
-  Debug_printv("filename[%s], disksize[%lu] disktype[%d]", filename, disksize, disk_type);
-  std::string url = this->m_host->get_basepath();
+  Debug_printv("filename[%s], disksize[%lu]", filename, disksize);
 
-  mstr::toLower(url);
-  if ( url == "sd" )
-    url = "//sd";
-  url += filename;
+  unmount();
+  if ( MediaType::discover_mediatype(filename) == MEDIATYPE_UNKNOWN )
+    RETURN_ERROR_AS_TRUE();
+
+  // Read the image through the handle the Fuji device opened
+  m_image = fileh;
+  std::string url = FnFileMFileSystem::attach(mountName(), fileh, filename, disksize);
 
   Debug_printv("DRIVE[#%d] URL[%s] MOUNT[%s]", m_devnr, url.c_str(), filename);
 
   m_cwd.reset( MFSOwner::File( url ) );
 
-  return MediaType::discover_mediatype(filename); // MEDIATYPE_UNKNOWN
+  RETURN_SUCCESS_AS_FALSE();
 }
 
 
@@ -1514,12 +1502,27 @@ mediatype_t iecDrive::mount(FILE *f, const char *filename, uint32_t disksize,
 void iecDrive::unmount()
 {
     Debug_printv("DRIVE[#%d] UNMOUNT\r\n", m_devnr);
+    if ( m_image == nullptr )
+        return;
+
+    // Detach first, so that nothing reads the image once it is closed
+    FnFileMFileSystem::detach(mountName());
+    m_cwd.reset( MFSOwner::File("/") );
+    fnio::fclose(m_image);
+    m_image = nullptr;
 
     // if (m_cwd != nullptr)
     // {
     //   //m_cwd->unmount();
     //   device_active = false;
     // }
+}
+
+
+// Create blank disk
+success_is_true iecDrive::write_blank(fnFile *f, const NewDiskRequest &req)
+{
+  return BlankImage::create(f, req.filename, req.sectorSize, req.numSectors);
 }
 
 

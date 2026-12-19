@@ -3,10 +3,13 @@
 #include "disk.h"
 #include "fujiCommandID.h"
 
+#include <algorithm>
 #include <cstring>
+#include <string>
 
 #include "../../include/debug.h"
 
+#include "compat_string.h"
 #include "fujiDevice.h"
 #include "utils.h"
 
@@ -16,6 +19,11 @@ rs232Disk::rs232Disk()
     _mount_time = 0;
 }
 
+rs232Disk::~rs232Disk()
+{
+    unmount();
+}
+
 // Read disk data and send to computer
 void rs232Disk::rs232_read(uint32_t sector)
 {
@@ -23,265 +31,177 @@ void rs232Disk::rs232_read(uint32_t sector)
 
     Debug_printf("disk READ %lu\n", sector);
 
-    if (_disk == nullptr)
+    if (!isMounted())
     {
         SYSTEM_BUS.transaction_error();
         return;
     }
 
-    uint32_t readcount;
-
-    bool err = _disk->read(sector, &readcount);
-
-    // Send result to Atari
-    SYSTEM_BUS.transaction_send(_disk->_disk_sectorbuff, readcount, err);
+    ByteBuffer buffer;
+    bool err = _media->readBlock(sector, buffer).is_error();
+    SYSTEM_BUS.transaction_send(buffer.data(), err ? 0 : buffer.size(), err);
 }
 
 // Write disk data from computer
-void rs232Disk::rs232_write(uint32_t sector, bool verify)
+void rs232Disk::rs232_write(uint32_t sector, bool /*verify*/)
 {
-    //Debug_print("disk WRITE\n");
-
     SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
 
-    if (_disk != nullptr)
+    uint16_t size = 0;
+    ByteBuffer buffer;
+    if (isMounted())
+        size = _media->blockSize(sector);
+    if (size > 0)
     {
-        uint16_t sectorSize = _disk->sector_size(sector);
-
-        memset(_disk->_disk_sectorbuff, 0, DISK_SECTORBUF_SIZE);
-
-        if (SYSTEM_BUS.transaction_get(_disk->_disk_sectorbuff, sectorSize))
+        buffer.assign(size, 0);
+        if (SYSTEM_BUS.transaction_get(buffer.data(), size).is_success()
+            && _media->writeBlock(sector, buffer).is_success())
         {
-            if (_disk->write(sector, verify) == false)
-            {
-                SYSTEM_BUS.transaction_success();
-                return;
-            }
+            SYSTEM_BUS.transaction_success();
+            return;
         }
     }
 
     SYSTEM_BUS.transaction_error();
 }
 
-// Status
-void rs232Disk::rs232_status(FujiStatusReq reqType)
+// Four bytes as an Atari 810 or XF551 reports them; only the bits the geometry
+// and write protection decide are set.
+void rs232Disk::rs232_status(FujiStatusReq /*reqType*/)
 {
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
     Debug_print("disk STATUS\n");
 
-    /* STATUS BYTES
-        #0 - Drive status
-            Bit 7 = 1: 26 sectors per track (1050/XF551 drive)
-            Bit 6 = 1: Double sided disk (XF551 drive)
-            Bit 5 = 1: Double density (XF551 drive)
-            Bit 4 = 1: Motor running (always 0 on XF551)
+    constexpr uint8_t FORMAT_TIMEOUT_810 = 0xE0;
+    uint8_t driveStatus = 0;
+    uint8_t controllerStatus = 0;
 
-            Bit 3 = 1: Failed due to write protected disk
-            Bit 2 = 1: Unsuccessful PUT operation
-            Bit 1 = 1: Receive error on last data frame (XF551)
-            Bit 0 = 1: Receive error on last command frame (XF551)
+    if (isMounted())
+    {
+        PercomBlock geometry = derivePercom();
+        if (geometry.density == PERCOM_DENSITY_MFM)
+            driveStatus |= DRIVE_STATUS_DOUBLE_DENSITY;
+        if (geometry.numSides == 1)
+            driveStatus |= DRIVE_STATUS_DOUBLE_SIDED;
+        if (geometry.sectorsPerTrack == 26)
+            driveStatus |= DRIVE_STATUS_ENHANCED_DENSITY;
+        if (_media->isReadOnly())
+        {
+            driveStatus |= DRIVE_STATUS_WRITE_PROTECT;
+            controllerStatus |= CONTROLLER_STATUS_WRITE_PROTECT;
+        }
+    }
 
-        #1 - Floppy drive controller status (inverted from FDC)
-            Bit 7 = 0: Drive not ready (1050 drive)
-            Bit 6 = 0: Write protect error
-            Bit 5 = 0: Deleted sector (sector marked as deleted in sector header)
-            Bit 4 = 0: Record not found (missing sector)
-
-            Bit 3 = 0: CRC error
-            Bit 2 = 0: Lost data
-            Bit 1 = 0: Data request pending
-            Bit 0 = 0: Busy
-
-        #2 - Format timeout
-              810 drive: $E0 = 224 vertical blanks (4 mins NTSC)
-            XF551 drive: $FE = 254 veritcal blanks (4.5 mins NTSC)
-
-        #3 - Unused ($00)
-    */
-    // TODO: Why $DF for second byte?
-    // TODO: Set bit 4 of drive status and bit 6 of FDC status on read-only disk
-#define DRIVE_DEFAULT_TIMEOUT_810 0xE0
-#define DRIVE_DEFAULT_TIMEOUT_XF551 0xFE
-
-    uint8_t _status[4];
-    _status[0] = 0x00;
-    _status[1] = ~DISK_CTRL_STATUS_CLEAR; // Negation of default clear status
-    _status[2] = DRIVE_DEFAULT_TIMEOUT_810;
-    _status[3] = 0x00;
-
-    if (_disk != nullptr)
-        _disk->status(_status);
-
-    Debug_printf("response: 0x%02x, 0x%02x, 0x%02x\n", _status[0], _status[1], _status[2]);
-
-    SYSTEM_BUS.transaction_send(_status, sizeof(_status), false);
+    // The controller byte is sent inverted, as the FDC reports it.
+    uint8_t status[4] = {driveStatus, (uint8_t)~controllerStatus, FORMAT_TIMEOUT_810, 0};
+    SYSTEM_BUS.transaction_send(status, sizeof(status), false);
 }
 
-// Disk format
+// Nothing on this bus formats a disk image.
 void rs232Disk::rs232_format()
 {
     SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
-    Debug_print("disk FORMAT\n");
-
-    if (_disk == nullptr)
-    {
-        SYSTEM_BUS.transaction_error();
-        return;
-    }
-
-    uint32_t responsesize;
-    bool err = _disk->format(&responsesize);
-
-    // Send to computer
-    SYSTEM_BUS.transaction_send(_disk->_disk_sectorbuff, responsesize, err);
+    Debug_print("disk FORMAT not supported\n");
+    SYSTEM_BUS.transaction_error();
 }
 
-// Read percom block
+// Taken from the data tracks: track 0 is often a different format from the
+// rest, so it counts only on a single-track disk.
+rs232Disk::PercomBlock rs232Disk::derivePercom()
+{
+    PercomBlock geometry = {};
+    if (!isMounted() || _media->cylinderCount() == 0)
+        return geometry;
+
+    uint16_t cylinders = _media->cylinderCount();
+    uint8_t sides = _media->sideCount();
+    uint8_t sectorsPerTrack = 0;
+    uint16_t sectorSize = 0;
+    bool mfm = false;
+    for (uint16_t cylinder = cylinders > 1 ? 1 : 0; cylinder < cylinders; cylinder++)
+    {
+        for (uint8_t side = 0; side < sides; side++)
+        {
+            TrackGeometry track = _media->trackGeometry(cylinder, side);
+            sectorsPerTrack = std::max(sectorsPerTrack, track.sectorCount);
+            sectorSize = std::max(sectorSize, track.sectorSize);
+            mfm = mfm || track.encoding == TrackEncoding::MFM;
+        }
+    }
+
+    geometry.numTracks = cylinders > UINT8_MAX ? 0 : (uint8_t)cylinders;
+    geometry.stepRate = 0x01;
+    geometry.sectorsPerTrack = sectorsPerTrack;
+    geometry.numSides = sides - 1;
+    geometry.density = mfm ? PERCOM_DENSITY_MFM : PERCOM_DENSITY_FM;
+    geometry.sectorSize = sectorSize;
+    geometry.drivePresent = 0xFF;
+
+    return geometry;
+}
+
 void rs232Disk::rs232_read_percom_block()
 {
     SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
     Debug_print("disk READ PERCOM BLOCK\n");
 
-    if (_disk == nullptr)
+    if (!isMounted())
     {
         SYSTEM_BUS.transaction_error();
         return;
     }
 
-#ifdef VERBOSE_DISK
-    _disk->dump_percom_block();
-#endif
-    SYSTEM_BUS.transaction_send((uint8_t *)&_disk->_percomBlock, sizeof(_disk->_percomBlock), false);
+    PercomBlock geometry = derivePercom();
+    SYSTEM_BUS.transaction_send((uint8_t *)&geometry, sizeof(geometry), false);
 }
 
-// Write percom block
-void rs232Disk::rs232_write_percom_block()
+error_is_true rs232Disk::mount(fnFile *fileh, const char *filename, uint32_t /*disksize*/,
+                               disk_access_flags_t access_mode, fujiHost *host)
 {
-    SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
-    Debug_print("disk WRITE PERCOM BLOCK\n");
-
-    if (_disk == nullptr)
-    {
-        SYSTEM_BUS.transaction_error();
-        return;
-    }
-
-    SYSTEM_BUS.transaction_get((uint8_t *)&_disk->_percomBlock, sizeof(_disk->_percomBlock));
-#ifdef VERBOSE_DISK
-    _disk->dump_percom_block();
-#endif
-    SYSTEM_BUS.transaction_success();
-}
-
-/* Mount Disk
-   We determine the type of image based on the filename extenrs232n.
-   If the disk_type value passed is not MEDIATYPE_UNKNOWN then that's used instead.
-   If filename has no extenrs232n or is NULL and disk_type is MEDIATYPE_UNKOWN,
-   then we assume it's MEDIATYPE_ATR.
-   Return value is MEDIATYPE_UNKNOWN in case of failure.
-*/
-mediatype_t rs232Disk::mount(fnFile *f, const char *filename, uint32_t disksize,
-                             disk_access_flags_t access_mode, mediatype_t disk_type)
-{
-    // TAPE or CASSETTE: use this function to send file info to cassette device
-    //  MediaType::discover_mediatype(filename) can detect CAS and WAV files
     Debug_print("disk MOUNT\n");
 
-    // Destroy any existing MediaType
-    if (_disk != nullptr)
-    {
-        delete _disk;
-        _disk = nullptr;
-    }
+    unmount();
 
-    // Determine MediaType based on filename extenrs232n
-    if (disk_type == MEDIATYPE_UNKNOWN && filename != nullptr)
-        disk_type = MediaType::discover_mediatype(filename);
+    std::string path = filename != nullptr ? filename : "";
+    bool readOnly = !(access_mode & DISK_ACCESS_MODE_WRITE);
+    _media = Formats::open<BlockMedia>(path, fileh, host, readOnly);
+    if (!_media)
+        RETURN_ERROR_AS_TRUE();
 
-    // TODO: Stupid hack to treat ROM-sized files as ROMs and not disks. Should be
-    // replaced with proper ROM-handling logic
-    if (disksize == 8192 || disksize == 16384 || disksize == 32768)
-        return mountROM(f, filename, disksize, disk_type);
-
-    // Now mount based on MediaType
-    switch (disk_type)
-    {
-    case MEDIATYPE_IMG:
-    case MEDIATYPE_UNKNOWN:
-    default:
-        device_active = true;
-        _mount_time = time(NULL);
-        _disk = new MediaTypeImg();
-        return _disk->mount(f, disksize);
-    }
+    device_active = true;
+    _mount_time = time(nullptr);
+    RETURN_SUCCESS_AS_FALSE();
 }
 
-mediatype_t rs232Disk::mount_disk_media(fnFile *f, const char *filename, uint32_t disksize,
-                                         mediatype_t disk_type)
-{
-    return mount(f, filename, disksize, DISK_ACCESS_MODE_READ, disk_type);
-}
-
-mediatype_t rs232Disk::mountROM(fnFile *f, const char *filename, uint32_t disksize, mediatype_t disk_type)
-{
-    uint32_t offset, rlen, sectorNum;
-    MediaTypeImg romImage;
-
-
-    romImage.mount(f, disksize);
-
-    Debug_printv("Attempting to send ROM contents to pico");
-    // "open" RAM in bank
-    if (!SYSTEM_BUS.sendCommand(FUJI_DEVICEID_DBC, NETCMD_OPEN, (uint16_t) 0)) {
-        Debug_printv("Failed to open pico");
-        return (mediatype_t) -1;
-    }
-
-    for (offset = sectorNum = 0; offset < disksize; offset += rlen, sectorNum++)
-    {
-        if (romImage.read(sectorNum, &rlen) != 0)
-            break;
-        if (!SYSTEM_BUS.sendCommand(FUJI_DEVICEID_DBC, NETCMD_WRITE,
-                                    std::string((char *) romImage._disk_sectorbuff, rlen))) {
-            Debug_printv("Failed to send block");
-            break;
-        }
-    }
-
-    // "closing" RAM will make the bank active
-    SYSTEM_BUS.sendCommand(FUJI_DEVICEID_DBC, NETCMD_CLOSE);
-
-    return disk_type;
-}
-
-// Destructor
-rs232Disk::~rs232Disk()
-{
-    if (_disk != nullptr)
-    {
-        delete _disk;
-        _disk = nullptr;
-    }
-}
-
-// Unmount disk file
 void rs232Disk::unmount()
 {
     Debug_print("disk UNMOUNT\n");
 
-    if (_disk != nullptr)
+    if (_media != nullptr)
     {
-        _disk->unmount();
-        device_active = false;
-        _mount_time = 0;
+        _media->close();
+        _media.reset();
     }
+    device_active = false;
+    _mount_time = 0;
 }
 
-// Create blank disk
-success_is_true rs232Disk::write_blank(fnFile *f, uint16_t sectorSize, uint16_t numSectors)
+// An IMD name gets a blank IBM-3740 image; anything else a raw one.
+success_is_true rs232Disk::write_blank(fnFile *f, const NewDiskRequest &req)
 {
     Debug_print("disk CREATE NEW IMAGE\n");
 
-    return MediaTypeImg::create(f, sectorSize, numSectors);
+    if (Media::matchExtension(req.filename, IMDDisk::extensions).has_value())
+        return IMDDisk::create(f, req.sectorSize, req.numSectors);
+    return RawDisk::create(f, req.sectorSize, req.numSectors);
+}
+
+// Boots on an MSX when the type includes a system file.
+success_is_true rs232Disk::write_blank(fnFile *fileh, const NewDiskTypedRequest &req)
+{
+    Debug_print("disk CREATE NEW MSX IMAGE\n");
+    return MSXDiskImage::create(fileh, req.numBlocks,
+                                static_cast<MSXDiskImage::DOS>(req.createType));
 }
 
 // Process command
@@ -291,25 +211,28 @@ void rs232Disk::rs232_process(const FujiBusPacket &packet)
 
     switch (packet.command())
     {
-    case DISKCMD_READ:
-        rs232_read(packet.param(0));
+    case CMD::DISK_READ:
+    case CMD::DISK_PUT:
+    case CMD::DISK_WRITE:
+        // The sector number is the first field; without one, param(0) would
+        // throw (and with exceptions off, abort)
+        if (packet.paramCount() < 1)
+            break;
+        if (packet.command() == CMD::DISK_READ)
+            rs232_read(packet.param(0));
+        else
+            rs232_write(packet.param(0), packet.command() == CMD::DISK_WRITE);
         return;
-    case DISKCMD_PUT:
-        rs232_write(packet.param(0), false);
+    case CMD::DISK_STATUS:
+        rs232_status(packet.paramCount() ? static_cast<FujiStatusReq>(packet.param(0))
+                                         : FujiStatusReq::CONNERR);
         return;
-    case DISKCMD_STATUS:
-    case DISKCMD_WRITE:
-        rs232_write(packet.param(0), true);
-        return;
-    case DISKCMD_FORMAT:
-    case DISKCMD_FORMAT_MEDIUM:
+    case CMD::DISK_FORMAT:
+    case CMD::DISK_FORMAT_MEDIUM:
         rs232_format();
         return;
-    case DISKCMD_PERCOM_READ:
+    case CMD::DISK_PERCOM_READ:
         rs232_read_percom_block();
-        return;
-    case DISKCMD_PERCOM_WRITE:
-        rs232_write_percom_block();
         return;
     default:
         break;

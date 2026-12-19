@@ -1,34 +1,41 @@
 #ifndef IEC_H
 #define IEC_H
 
-#include <cstdint>
-#include <forward_list>
-#include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
-#include <utility>
-#include <string>
-#include <map>
-#include <queue>
-#include <memory>
-#include <driver/gpio.h>
-#include <esp_timer.h>
-#include "fnSystem.h"
-
-#include <soc/gpio_reg.h>
-
-#include "../../../include/debug.h"
-#include "../../../include/pinmap.h"
-
-//#include "IECHost.h"
-#include "IECDevice.h"
+#include "bus.h"
 #include "IECBusHandler.h"
+#include "FujiIECPacket.h"
+#include "virtualDevice.h"
+#include "IECFileDevice.h"
+#include "string_utils.h"
+#include "NetIEC.h"
+#include "BoIPChannel.h"
+
+#define FUJI_COMMAND_PACKET FujiIECPacket
 
 #define BUS_DEVICEID_PRINTER 4
 #define BUS_DEVICEID_DISK 8
 #define BUS_DEVICEID_NETWORK 16
 
+enum {
+  OPCODE_NO_PAYLOAD  = 0x01,
+  OPCODE_HAS_PAYLOAD = 0x02,
+};
 
+// First byte of every command response, followed by any reply data
+enum {
+  TRANSACTION_STATUS_OK    = 0x00,
+  TRANSACTION_STATUS_ERROR = 0x01,
+};
+
+// The class FujiDiskDrive derives from on this bus
+using DiskDriveBase = IECFileDevice;
+class MediaType;
+using DiskDriveMedia = MediaType;
 class iecDrive;
+using PlatformDiskDrive = iecDrive;
+
+class iecFuji;
+class FujiDiskDrive;
 
 /**
  * @class systemBus
@@ -54,27 +61,47 @@ public:
      */
     void shutdown();
 
-    /**
-     * @brief Are we shutting down?
-     * @return value of shuttingDown
-     */
-    bool getShuttingDown() { return shuttingDown; }
-
     // needed for fujiDevice compatibility
     void changeDeviceId(iecDrive *pDevice, int device_id);
+
+    CHARSET busCharset() const override { return CHARSET::PETSCII; }
 
     void transaction_accept(transState_t expectMoreData) override;
     void transaction_success() override;
     void transaction_error() override;
-    success_is_true transaction_get(void *data, size_t len) override;
+    using SystemBusBase::transaction_get;
+    size_result_t transaction_get(void *data, size_t len) override;
     using SystemBusBase::transaction_send;
     void transaction_send(const void *data, size_t len, bool is_error=false) override;
 
+    // FIXME - bus should be creating the packet
+    FujiIECPacket *_activePacket {};
+
+    // FIXME - belongs in IECBusHandler, not here or in devices
+    int8_t iecCanRead(device_state_t state) {
+        if (state == DEVICE_TALK)
+            return std::min((size_t) 2, _transaction_response.size());
+        return 0;
+    }
+    uint8_t iecRead() {
+        uint8_t val = 0;
+        if (_transaction_response.size())
+        {
+            val = _transaction_response.front();
+            _transaction_response.erase(_transaction_response.begin());
+        }
+        return val;
+    }
+
+    void rotateDevices(const std::vector<FujiDiskDrive *> &devices, int amount) {}
+    fujiDeviceID_t fujiIDForDevice(FujiDiskDrive *device);
+
  private:
-    /**
-     * @brief is device shutting down?
-     */
-    bool shuttingDown = false;
+    ByteBuffer _transaction_response;
+
+    // With [BOIP] enabled, an emulator's bus master sends the transactions over NetIEC
+    BoIPChannel _boip;
+    NetIEC _netiec{*this};
 
 };
 /**

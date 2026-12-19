@@ -23,12 +23,11 @@ protected:
     void iwm_open(const iwm_decoded_cmd_t &cmd) override;
     void iwm_close(const iwm_decoded_cmd_t &cmd) override;
     void iwm_write(const iwm_decoded_cmd_t &cmd) override;
-    void shutdown() override {}
 
     printer_emu *_pptr = nullptr;
     FileSystem *_storage = nullptr;
 
-    time_t _last_ms;
+    time_t _last_ms = 0;
     // TODO following are copied over from sio/printer.h
     // uint8_t _lastaux1;
     // uint8_t _lastaux2;
@@ -67,7 +66,6 @@ public:
 
 private:
     printer_type _ptype;
-    int _llen = 0;
 };
 
 

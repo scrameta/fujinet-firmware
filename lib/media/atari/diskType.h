@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "fnio.h"
 #include "fujiHost.h"
+#include "diskAccess.h"
 
 #define INVALID_SECTOR_VALUE 65536
 
@@ -32,7 +33,7 @@
 #define DISK_DRIVE_STATUS_DOUBLE_SIDED 0x40
 #define DISK_DRIVE_STATUS_ENHANCED_DENSITY 0x80
 
-enum mediatype_t
+enum mediatype_t : uint8_t
 {
     MEDIATYPE_UNKNOWN = 0,
     MEDIATYPE_ATR,
@@ -51,38 +52,34 @@ protected:
     int32_t _disk_last_sector = INVALID_SECTOR_VALUE;
     uint8_t _disk_controller_status = DISK_CTRL_STATUS_CLEAR;
     bool _disk_readonly = true;
-    uint16_t _high_score_sector = 0; /* High score sector to allow write. 1-65535 */
-    uint8_t _high_score_num_sectors = 0;
 
 public:
     struct
     {
         uint8_t num_tracks;
         uint8_t step_rate;
-        uint8_t sectors_per_trackH;
-        uint8_t sectors_per_trackL;
+        u16be_t sectors_per_track;
         uint8_t num_sides;
         uint8_t density;
-        uint8_t sector_sizeH;
-        uint8_t sector_sizeL;
+        u16be_t sector_size;
         uint8_t drive_present;
         uint8_t reserved1;
         uint8_t reserved2;
         uint8_t reserved3;
     } _percomBlock;
-
-    char _disk_filename[256];
+    static_assert(sizeof(_percomBlock) == 12, "_percomBlock must be 12 bytes");
 
     uint8_t _disk_sectorbuff[DISK_SECTORBUF_SIZE];
     uint32_t _disk_num_sectors = 0;
     uint16_t _disk_sector_size = DISK_BYTES_PER_SECTOR_SINGLE;
 
-    fujiHost *_disk_host = nullptr;
-
     mediatype_t _disktype = MEDIATYPE_UNKNOWN;
     bool _allow_hsio = true;
 
-    virtual mediatype_t mount(fnFile *f, uint32_t disksize) = 0;
+    // host reopens the image read-write for a high-score sector; may be nullptr.
+    virtual mediatype_t mount(fnFile *f, const char *filename, uint32_t disksize,
+                              disk_access_flags_t access, fujiHost *host) = 0;
+    bool isReadOnly() const { return _disk_readonly; }
     virtual void unmount();
 
     // Returns TRUE if an error condition occurred
@@ -102,6 +99,7 @@ public:
 
     void dump_percom_block();
     void derive_percom_block(uint16_t numSectors);
+    void setOneLongTrack(uint16_t numSectors);
 
     virtual ~MediaType();
 };

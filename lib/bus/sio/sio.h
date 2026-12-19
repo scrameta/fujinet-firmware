@@ -6,6 +6,7 @@
 #include "UARTChannel.h"
 #include "NetSIO.h"
 #include "global_types.h"
+#include "global_defines.h"
 #include <forward_list>
 #include <cassert>
 
@@ -13,6 +14,7 @@
 
 #define DELAY_T4 850
 #define DELAY_T5 250
+#define DELAY_HSIO_DATA 1000 // us from COMPLETE to the data frame at high speed
 
 /*
 Examples of values that can be defined in PLATFORMIO.INI
@@ -56,12 +58,12 @@ FN_HISPEED_INDEX=40 //  18,806 (18,806) baud
 #define COMMAND_FRAME_SPEED_CHANGE_THRESHOLD 2
 #define SERIAL_TIMEOUT 300
 
-enum AtariSIODirection {
-    SIO_DIRECTION_NONE    = 0x00,
-    SIO_DIRECTION_READ    = 0x40,
-    SIO_DIRECTION_WRITE   = 0x80,
-    SIO_DIRECTION_INVALID = 0xFF,
-};
+typedef enum class SIO_DIRECTION {
+    NONE    = 0x00,
+    READ    = 0x40,
+    WRITE   = 0x80,
+    INVALID = 0xFF,
+} AtariSIODirection;
 
 typedef enum class SIO_SPEED {
     STANDARD,
@@ -89,7 +91,6 @@ class virtualDevice
     friend fujiDevice;
 
 protected:
-    fujiDeviceID_t _devnum;
     bool listen_to_type3_polls = false;
 
     /**
@@ -112,18 +113,13 @@ public:
      * @brief get the SIO device Number (1-255)
      * @return The device number registered for this device
      */
-    fujiDeviceID_t id() { return _devnum; };
+    fujiDeviceID_t id();
 
     /**
      * @brief Command 0x3F '?' intended to return a single byte to the atari via bus_to_computer(), which
      * signifies the high speed SIO divisor chosen by the user in their #FujiNet configuration.
      */
-    virtual void sio_high_speed();
-
-    /**
-     * @brief Is this virtualDevice holding the virtual disk drive used to boot CONFIG?
-     */
-    bool is_config_device = false;
+    void sio_high_speed();
 
     /**
      * @brief is device active (turned on?)
@@ -137,6 +133,13 @@ public:
      */
     uint8_t status_wait_count = 5;
 };
+
+// The class FujiDiskDrive derives from on this bus
+using DiskDriveBase = virtualDevice;
+class MediaType;
+using DiskDriveMedia = MediaType;
+class sioDisk;
+using PlatformDiskDrive = sioDisk;
 
 enum sio_message : uint16_t
 {
@@ -157,8 +160,6 @@ class systemBus : public SystemBusBase
     friend FujiSIOPacket;
 
 private:
-    std::forward_list<virtualDevice *> _daisyChain;
-
     int _command_frame_counter = 0;
 
     virtualDevice *_activeDev = nullptr;
@@ -169,7 +170,7 @@ private:
     sioNetStream *_streamDev = nullptr;
     sioCassette *_cassetteDev = nullptr;
     sioCPM *_cpmDev = nullptr;
-    sioPrinter *_printerdev = nullptr;
+    sioPrinter *_printerDev = nullptr;
 
     sioSpeedMode_t _sioBaud = SIO_SPEED::STANDARD;
     int _sioHighSpeedIndex = SIO_HISPEED_INDEX;
@@ -186,8 +187,6 @@ private:
 #ifndef ESP_PLATFORM
     bool _command_processed = false;
 #endif
-
-    transState_t _transaction_state = TRANS_STATE::INVALID;
 
     void _sio_process_cmd();
     void _sio_process_queue();
@@ -240,11 +239,7 @@ public:
     void service();
     void shutdown();
 
-    int numDevices();
-    void addDevice(virtualDevice *pDevice, fujiDeviceID_t device_id);
-    void remDevice(virtualDevice *pDevice);
-    virtualDevice *deviceById(fujiDeviceID_t device_id);
-    void changeDeviceId(virtualDevice *pDevice, int device_id);
+    void addDevice(virtualDevice *pDevice, fujiDeviceID_t device_id) override;
 
     int getBaudrate();                                          // Gets current SIO baud rate setting
     int getCurrentBaudrate();                                   // Gets current I/O channel baud rate
@@ -269,8 +264,6 @@ public:
     bool getUltraHighEnabled() { return useUltraHigh; }
     int getUltraHighBaudRate() { return _sioBaudUltraHigh; }
 
-    bool shuttingDown = false;                                  // TRUE if we are in shutdown process
-    bool getShuttingDown() { return shuttingDown; };
 
 #ifdef PINMAP_MEGAXE
     bool _sioDisabled = false;
@@ -282,11 +275,9 @@ public:
 #endif /* PINMAP_MEGAXE */
 
     sioCassette *getCassette() { return _cassetteDev; }
-    sioPrinter *getPrinter() { return _printerdev; }
+    sioPrinter *getPrinter() { return _printerDev; }
     sioCPM *getCPM() { return _cpmDev; }
 
-    // I wish this codebase would make up its mind to use camel or snake casing.
-    modem *get_modem() { return _modemDev; }
     bool commandAsserted();
 
 #ifdef ESP_PLATFORM
@@ -296,9 +287,11 @@ public:
     void transaction_accept(transState_t expectMoreData) override;
     void transaction_success() override;
     void transaction_error() override;
-    success_is_true transaction_get(void *data, size_t len) override;
+    using SystemBusBase::transaction_get;
+    size_result_t transaction_get(void *data, size_t len) override;
     using SystemBusBase::transaction_send;
     void transaction_send(const void *data, size_t len, bool is_error=false) override;
+    std::string busEOL() override { return STR_ATASCII_EOL; }
 
     // Everybody thinks "oh I know how a serial port works, I'll just
     // access it directly and bypass the bus!" ಠ_ಠ
@@ -322,9 +315,9 @@ public:
     void set_command_processed(bool processed);
     void sio_empty_ack();                                       // for NetSIO, notify hub we are not interested to handle the command
 
-    void set_proceed(bool level);
     void bus_idle(uint16_t ms) { _netsio.busIdle(ms); }
 #endif /* ESP_PLATFORM */
+    void set_proceed(bool level);
 
     bool motor_asserted();
 
@@ -337,6 +330,10 @@ public:
         else
             _port = &_netsio;
     }
+
+    // theFuji under this platform's own type, so platform code needs no cast
+    sioFuji *platformFuji = nullptr;
+    void setFuji(fujiDevice *fuji) override;
 };
 
 extern systemBus SYSTEM_BUS;

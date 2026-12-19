@@ -225,7 +225,8 @@ void rc2014Fuji::rc2014_disk_image_mount()
     disk.fileh = host.file_open(disk.filename, disk.filename, sizeof(disk.filename), flag);
 
     boot_config = false;
-    disk.disk_size = host.file_size(disk.fileh);
+    if (host.file_size(disk.fileh).to(&disk.disk_size).is_error())
+        disk.disk_size = 0;
     disk.disk_type = disk.disk_dev.mount(disk.fileh, disk.filename, disk.disk_size, disk.access_mode);
 }
 
@@ -238,7 +239,7 @@ void rc2014Fuji::rc2014_set_boot_config()
     rc2014_send_complete();
 }
 
-// Do SIO copy
+// Copy a file between hosts
 void rc2014Fuji::rc2014_copy_file()
 {
 }
@@ -248,21 +249,10 @@ void rc2014Fuji::rc2014_set_boot_mode()
 {
 }
 
-/*
- Opens an "app key".  This just sets the needed app key parameters (creator, app, key, mode)
- for the subsequent expected read/write command. We could've added this information as part
- of the payload in a WRITE_APPKEY command, but there was no way to do this for READ_APPKEY.
- Requiring a separate OPEN command makes both the read and write commands behave similarly
- and leaves the possibity for a more robust/general file read/write function later.
-*/
 void rc2014Fuji::rc2014_open_app_key()
 {
 }
 
-/*
-  The app key close operation is a placeholder in case we want to provide more robust file
-  read/write operations. Currently, the file is closed immediately after the read or write operation.
-*/
 void rc2014Fuji::rc2014_close_app_key()
 {
 }
@@ -302,7 +292,7 @@ void rc2014Fuji::rc2014_disk_image_umount()
 
 // Disk Image Rotate
 /*
-  We rotate disks my changing their disk device ID's. That prevents
+  We rotate disks by changing their disk device IDs. That prevents
   us from having to unmount and re-mount devices.
 */
 void rc2014Fuji::image_rotate()
@@ -427,7 +417,7 @@ void rc2014Fuji::rc2014_read_directory_entry()
         int bufsize = sizeof(dirpath);
         char *filenamedest = dirpath;
 
-        if (addtl & 0x80)
+        if (addtl & FUJI_DIR_FLAG_ADDITIONAL_DATA)
         {
             size_t details_len = set_additional_direntry_details(f, (uint8_t *)dirpath, maxlen);
             bufsize = sizeof(dirpath) - details_len;
@@ -861,7 +851,6 @@ void rc2014Fuji::rc2014_base64_encode_output()
 
     memcpy(p.data(), base64.base64_buffer.data(), len);
     base64.base64_buffer.erase(0, len);
-    base64.base64_buffer.shrink_to_fit();
 
     rc2014_send_buffer(p.data(), len);
     rc2014_flush();
@@ -956,7 +945,6 @@ void rc2014Fuji::rc2014_base64_decode_output()
     rc2014_send_ack();
     memcpy(p.data(), base64.base64_buffer.data(), len);
     base64.base64_buffer.erase(0, len);
-    base64.base64_buffer.shrink_to_fit();
 
     rc2014_send_buffer(p.data(), len);
     rc2014_flush();
@@ -1042,11 +1030,11 @@ void rc2014Fuji::setup()
 
     for (int i = 0; i < MAX_DISK_DEVICES; i++)
         SYSTEM_BUS.addDevice(&_fnDisks[i].disk_dev,
-                             static_cast<fujiDeviceID_t>(FUJI_DEVICEID_DISK + i));
+                             static_cast<fujiDeviceID_t>(FUJI_DEVICEID::DISK + i));
 
     theNetwork = new rc2014Network();
-    SYSTEM_BUS.addDevice(theNetwork, FUJI_DEVICEID_NETWORK);
-    SYSTEM_BUS.addDevice(theFuji, FUJI_DEVICEID_FUJINET);
+    SYSTEM_BUS.addDevice(theNetwork, FUJI_DEVICEID::NETWORK);
+    SYSTEM_BUS.addDevice(theFuji, FUJI_DEVICEID::FUJINET);
 }
 
 void rc2014Fuji::rc2014_process(uint32_t commanddata, uint8_t checksum)
@@ -1056,124 +1044,124 @@ void rc2014Fuji::rc2014_process(uint32_t commanddata, uint8_t checksum)
 
     switch (cmdFrame.comnd)
     {
-    case FUJICMD_RESET:
+    case CMD::FUJI_RESET:
         rc2014_reset_fujinet();
         break;
-    case FUJICMD_SCAN_NETWORKS:
+    case CMD::FUJI_SCAN_NETWORKS:
         rc2014_net_scan_networks();
         break;
-    case FUJICMD_GET_SCAN_RESULT:
+    case CMD::FUJI_GET_SCAN_RESULT:
         rc2014_net_scan_result();
         break;
-    case FUJICMD_SET_SSID:
+    case CMD::FUJI_SET_SSID:
         rc2014_net_set_ssid();
         break;
-    case FUJICMD_GET_SSID:
+    case CMD::FUJI_GET_SSID:
         rc2014_net_get_ssid();
         break;
-    case FUJICMD_GET_WIFISTATUS:
+    case CMD::FUJI_GET_WIFISTATUS:
         rc2014_net_get_wifi_status();
         break;
-    case FUJICMD_MOUNT_HOST:
+    case CMD::FUJI_MOUNT_HOST:
         rc2014_mount_host();
         break;
-    case FUJICMD_MOUNT_IMAGE:
+    case CMD::FUJI_MOUNT_IMAGE:
         rc2014_disk_image_mount();
         break;
-    case FUJICMD_OPEN_DIRECTORY:
+    case CMD::FUJI_OPEN_DIRECTORY:
         rc2014_open_directory();
         break;
-    case FUJICMD_READ_DIR_ENTRY:
+    case CMD::FUJI_READ_DIR_ENTRY:
         rc2014_read_directory_entry();
         break;
-    case FUJICMD_CLOSE_DIRECTORY:
+    case CMD::FUJI_CLOSE_DIRECTORY:
         rc2014_close_directory();
         break;
-    case FUJICMD_GET_DIRECTORY_POSITION:
+    case CMD::FUJI_GET_DIRECTORY_POSITION:
         rc2014_get_directory_position();
         break;
-    case FUJICMD_SET_DIRECTORY_POSITION:
+    case CMD::FUJI_SET_DIRECTORY_POSITION:
         rc2014_set_directory_position();
         break;
-    case FUJICMD_READ_HOST_SLOTS:
+    case CMD::FUJI_READ_HOST_SLOTS:
         rc2014_read_host_slots();
         break;
-    case FUJICMD_WRITE_HOST_SLOTS:
+    case CMD::FUJI_WRITE_HOST_SLOTS:
         rc2014_write_host_slots();
         break;
-    case FUJICMD_READ_DEVICE_SLOTS:
+    case CMD::FUJI_READ_DEVICE_SLOTS:
         rc2014_read_device_slots();
         break;
-    case FUJICMD_WRITE_DEVICE_SLOTS:
+    case CMD::FUJI_WRITE_DEVICE_SLOTS:
         rc2014_write_device_slots();
         break;
-    case FUJICMD_UNMOUNT_IMAGE:
+    case CMD::FUJI_UNMOUNT_IMAGE:
         rc2014_disk_image_umount();
         break;
-    case FUJICMD_GET_ADAPTERCONFIG:
+    case CMD::FUJI_GET_ADAPTERCONFIG:
         rc2014_get_adapter_config();
         break;
-    case FUJICMD_SET_DEVICE_FULLPATH:
+    case CMD::FUJI_SET_DEVICE_FULLPATH:
         rc2014_set_device_filename();
         break;
-    case FUJICMD_GET_DEVICE_FULLPATH:
+    case CMD::FUJI_GET_DEVICE_FULLPATH:
         rc2014_get_device_filename();
         break;
-    case FUJICMD_CONFIG_BOOT:
+    case CMD::FUJI_CONFIG_BOOT:
         rc2014_set_boot_config();
         break;
-    case FUJICMD_MOUNT_ALL:
+    case CMD::FUJI_MOUNT_ALL:
         fujicmd_mount_all_success();
         break;
-    case FUJICMD_ENABLE_DEVICE:
+    case CMD::FUJI_ENABLE_DEVICE:
         rc2014_enable_device();
         break;
-    case FUJICMD_DISABLE_DEVICE:
+    case CMD::FUJI_DISABLE_DEVICE:
         rc2014_disable_device();
         break;
-    case FUJICMD_DEVICE_ENABLE_STATUS:
+    case CMD::FUJI_DEVICE_ENABLE_STATUS:
         rc2014_device_enabled_status();
         break;
-    case FUJICMD_BASE64_ENCODE_INPUT:
+    case CMD::FUJI_BASE64_ENCODE_INPUT:
         rc2014_base64_encode_input();
         break;
-    case FUJICMD_BASE64_ENCODE_COMPUTE:
+    case CMD::FUJI_BASE64_ENCODE_COMPUTE:
         rc2014_base64_encode_compute();
         break;
-    case FUJICMD_BASE64_ENCODE_LENGTH:
+    case CMD::FUJI_BASE64_ENCODE_LENGTH:
         rc2014_base64_encode_length();
         break;
-    case FUJICMD_BASE64_ENCODE_OUTPUT:
+    case CMD::FUJI_BASE64_ENCODE_OUTPUT:
         rc2014_base64_encode_output();
         break;
-    case FUJICMD_BASE64_DECODE_INPUT:
+    case CMD::FUJI_BASE64_DECODE_INPUT:
         rc2014_base64_decode_input();
         break;
-    case FUJICMD_BASE64_DECODE_COMPUTE:
+    case CMD::FUJI_BASE64_DECODE_COMPUTE:
         rc2014_base64_decode_compute();
         break;
-    case FUJICMD_BASE64_DECODE_LENGTH:
+    case CMD::FUJI_BASE64_DECODE_LENGTH:
         rc2014_base64_decode_length();
         break;
-    case FUJICMD_BASE64_DECODE_OUTPUT:
+    case CMD::FUJI_BASE64_DECODE_OUTPUT:
         rc2014_base64_decode_output();
         break;
-    case FUJICMD_HASH_INPUT:
+    case CMD::FUJI_HASH_INPUT:
         rc2014_hash_input();
         break;
-    case FUJICMD_HASH_COMPUTE:
+    case CMD::FUJI_HASH_COMPUTE:
         rc2014_hash_compute(true);
         break;
-    case FUJICMD_HASH_COMPUTE_NO_CLEAR:
+    case CMD::FUJI_HASH_COMPUTE_NO_CLEAR:
         rc2014_hash_compute(false);
         break;
-    case FUJICMD_HASH_LENGTH:
+    case CMD::FUJI_HASH_LENGTH:
         rc2014_hash_length();
         break;
-    case FUJICMD_HASH_OUTPUT:
+    case CMD::FUJI_HASH_OUTPUT:
         rc2014_hash_output();
         break;
-    case FUJICMD_HASH_CLEAR:
+    case CMD::FUJI_HASH_CLEAR:
         rc2014_hash_clear();
         break;
     default:

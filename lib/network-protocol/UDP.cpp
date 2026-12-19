@@ -14,6 +14,7 @@
 
 #include "status_error_codes.h"
 #include "fnDNS.h"
+#include "utils.h"
 
 #include <vector>
 
@@ -57,15 +58,9 @@ fujiError_t NetworkProtocolUDP::open(PeoplesUrlParser *urlParser,
         port = atoi(urlParser->port.c_str());
     }
 
-    // Attempt to bind port.
-#ifdef ESP_PLATFORM
-    unsigned short bind_port = port;
-#else
-    // set listening port (empty target host) or use any src port (target host is not empty)
-    unsigned short bind_port = dest.empty() ? port : 0;
-#endif
-    Debug_printf("Binding port %u\r\n", bind_port);
-    if (udp.begin(bind_port) == false)
+    // A sending channel binds its destination port too: a peer may send to that port
+    Debug_printf("Binding port %u\r\n", port);
+    if (udp.begin(port) == false)
     {
         errno_to_error();
         return FUJI_ERROR::UNSPECIFIED;
@@ -189,6 +184,14 @@ fujiError_t NetworkProtocolUDP::status(NetworkStatus *status)
     return FUJI_ERROR::NONE;
 }
 
+size_t NetworkProtocolUDP::available()
+{
+    size_t avail = receiveBuffer->size();
+    if (!avail)
+        avail = udp.available();
+    return avail;
+}
+
 fujiError_t NetworkProtocolUDP::set_destination(const uint8_t *sp_buf, unsigned short len)
 {
 #ifdef ESP_PLATFORM // TODO review & merge
@@ -222,7 +225,6 @@ fujiError_t NetworkProtocolUDP::set_destination(const uint8_t *sp_buf, unsigned 
     return FUJI_ERROR::NONE; // no error.
 }
 
-#ifndef ESP_PLATFORM
 fujiError_t NetworkProtocolUDP::get_remote(void *sp_buf, unsigned short len)
 {
     char port_part[8];
@@ -230,11 +232,10 @@ fujiError_t NetworkProtocolUDP::get_remote(void *sp_buf, unsigned short len)
     snprintf(port_part, sizeof port_part, ":%d\x9b", udp.remotePort());
     strlcpy((char *)sp_buf, compat_inet_ntoa(udp.remoteIP()), len);
     strlcat((char *)sp_buf, port_part, len);
-    Debug_printf("UDP remote is %s\n", sp_buf);
+    Debug_printf("UDP remote is %s\n", static_cast<char *>(sp_buf));
 
     return FUJI_ERROR::NONE; // no error.
 }
-#endif
 
 bool NetworkProtocolUDP::is_multicast()
 {

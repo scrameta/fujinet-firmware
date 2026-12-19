@@ -1,5 +1,7 @@
 #ifdef ESP_PLATFORM
   #include <esp_system.h>
+  #include <esp_heap_caps.h>
+  #include <esp_rom_sys.h>
   #include <nvs_flash.h>
   #ifdef ATARI
     #include <esp32/himem.h>
@@ -23,9 +25,14 @@
 #include "fnSystem.h"
 #include "fnConfig.h"
 #include "fnPassword.h"
+
+#ifdef CONFIG_USB_PICOBOOT_HOST_ENABLED
+#include "fnPicoUpdater.h"
+#endif
 #include "fnWiFi.h"
 
 #include "fsFlash.h"
+#include "clipboardManager.h"
 #include "fnFsSD.h"
 
 #include "fnLedStrip.h"
@@ -106,6 +113,18 @@ void main_shutdown_handler()
     SYSTEM_BUS.shutdown();
 }
 
+#if defined(ESP_PLATFORM) && defined(DEBUG)
+// Names an OOM at the point it happens; internal-DRAM exhaustion otherwise surfaces
+// far away as a timeout or a silently degraded service. esp_rom_printf because the
+// allocator calls this, possibly from an ISR - Debug_printv would allocate.
+static void heap_alloc_failed_hook(size_t size, uint32_t caps, const char *function_name)
+{
+    esp_rom_printf("ALLOC FAILED: %u bytes caps 0x%x in %s, free internal/total heap: %u/%u\r\n",
+                   (unsigned)size, (unsigned)caps, function_name ? function_name : "?",
+                   (unsigned)esp_get_free_internal_heap_size(), (unsigned)esp_get_free_heap_size());
+}
+#endif
+
 // Initial setup
 #ifdef ESP_PLATFORM
 void main_setup()
@@ -113,6 +132,12 @@ void main_setup()
 void main_setup(int argc, char *argv[])
 #endif
 {
+    // Before anything reaches the Fuji device through the bus
+    static PlatformFuji platformFuji;
+    SYSTEM_BUS.setFuji(&platformFuji);
+    // A bus that was shut down latches this. A host that restarts the service in
+    // one process runs main_setup() again; TNFS would otherwise fake success.
+    SYSTEM_BUS.setShuttingDown(false);
 
     // program arguments
 #ifndef ESP_PLATFORM
@@ -157,6 +182,7 @@ void main_setup(int argc, char *argv[])
     Debug_printf("\r\n\r\n--~--~--~--\nFujiNet %s Started @ %lu\r\n", fnSystem.get_fujinet_version(), startms);
     Debug_printf("Starting heap: %lu\r\n", fnSystem.get_free_heap_size());
     Debug_printv("Heap: %lu\r\n",esp_get_free_internal_heap_size());
+    heap_caps_register_failed_alloc_callback(heap_alloc_failed_hook);
     #ifdef ATARI
     Debug_printf("PsramSize %u\r\n", fnSystem.get_psram_size());
     Debug_printf("himem phys %u\r\n", esp_himem_get_phys_size());
@@ -222,6 +248,7 @@ void main_setup(int argc, char *argv[])
     fnLedManager.setup();
 
     fsFlash.start();
+    fnClipboard.attach_storage(&fsFlash);
 #ifdef ESP_PLATFORM
     fnSDFAT.start();
 #else
@@ -237,18 +264,18 @@ void main_setup(int argc, char *argv[])
     // Load the device password (kept in flash, separate from the config file)
     fnPassword.setup();
 
+#ifdef CONFIG_USB_PICOBOOT_HOST_ENABLED
+    fnPicoUpdater.bootCheck();
+#endif
+
     // WiFi/BT auto connect moved to app_main()
 
 #ifdef BUILD_ATARI
-    theFuji->setup();
-    SYSTEM_BUS.addDevice(theFuji, FUJI_DEVICEID_FUJINET); // the FUJINET!
+    SYSTEM_BUS.theFuji->setup();
+    SYSTEM_BUS.addDevice(SYSTEM_BUS.theFuji, FUJI_DEVICEID::FUJINET); // the FUJINET!
 
     if (Config.get_apetime_enabled() == true)
-        SYSTEM_BUS.addDevice(&clockDevice, FUJI_DEVICEID_CLOCK); // Clock for Atari, APETime compatible, but extended for additional return types
-
-#ifdef ESP_PLATFORM
-    SYSTEM_BUS.addDevice(&streamDev, FUJI_DEVICEID_MIDI); // UDP/MIDI device
-#endif
+        SYSTEM_BUS.addDevice(&platformClock, FUJI_DEVICEID::CLOCK); // APETime compatible, extended for additional return types
 
     // add PCLink device only if we have SD card
     if (fnSDFAT.running())
@@ -259,7 +286,7 @@ void main_setup(int argc, char *argv[])
 #else
         pcLink.mount(1, Config.get_general_SD_path().c_str()); // mount SD as PCL1:
 #endif
-        SYSTEM_BUS.addDevice(&pcLink, FUJI_DEVICEID_PCLINK); // PCLink
+        SYSTEM_BUS.addDevice(&pcLink, FUJI_DEVICEID::PCLINK); // PCLink
     }
 
     // Create a new printer object, setting its output depending on whether we have SD or not
@@ -273,23 +300,21 @@ void main_setup(int argc, char *argv[])
     sioPrinter *ptr = new sioPrinter(ptrfs, ptype);
     fnPrinters.set_entry(0, ptr, ptype, Config.get_printer_port(0));
 
-    SYSTEM_BUS.addDevice(ptr, (fujiDeviceID_t) (FUJI_DEVICEID_PRINTER
+    SYSTEM_BUS.addDevice(ptr, (fujiDeviceID_t) (FUJI_DEVICEID::PRINTER
                                                 + fnPrinters.get_port(0))); // P:
 
     sioR = new modem(ptrfs, Config.get_modem_sniffer_enabled()); // Config/User selected sniffer enable
 
-    SYSTEM_BUS.addDevice(sioR, FUJI_DEVICEID_SERIAL); // R:
+    SYSTEM_BUS.addDevice(sioR, FUJI_DEVICEID::SERIAL); // R:
 
-    SYSTEM_BUS.addDevice(&sioV, FUJI_DEVICEID_VOICE); // P3:
-
-    SYSTEM_BUS.addDevice(&sioZ, FUJI_DEVICEID_CPM); // (ATR8000 CPM)
+    SYSTEM_BUS.addDevice(&sioV, FUJI_DEVICEID::VOICE); // P3:
 
     // Go setup SIO
     SYSTEM_BUS.setup();
 #endif // BUILD_ATARI
 
 #ifdef BUILD_COCO
-    theFuji->setup();
+    SYSTEM_BUS.theFuji->setup();
 
     FileSystem *ptrfs = fnSDFAT.running() ? (FileSystem *)&fnSDFAT : (FileSystem *)&fsFlash;
     drivewirePrinter::printer_type ptype = Config.get_printer_type(0);
@@ -310,22 +335,21 @@ void main_setup(int argc, char *argv[])
     // Setup IEC Bus
     SYSTEM_BUS.setup();
 
-    theFuji->setup();
+    SYSTEM_BUS.theFuji->setup();
     //sioR = new iecModem(ptrfs, Config.get_modem_sniffer_enabled());
 
 #endif // BUILD_IEC
 
 #ifdef BUILD_LYNX
-    theFuji->setup();
+    SYSTEM_BUS.theFuji->setup();
     SYSTEM_BUS.setup();
 #endif
 
 #ifdef BUILD_RS232
-    theFuji->setup();
+    SYSTEM_BUS.theFuji->setup();
     SYSTEM_BUS.setup();
-    SYSTEM_BUS.addDevice(theFuji, FUJI_DEVICEID_FUJINET);
-    if (Config.get_apetime_enabled() == true)
-        SYSTEM_BUS.addDevice(&apeTime, FUJI_DEVICEID_CLOCK); // Clock for Atari, APETime compatible, but extended for additional return types
+    SYSTEM_BUS.addDevice(SYSTEM_BUS.theFuji, FUJI_DEVICEID::FUJINET);
+    SYSTEM_BUS.addDevice(&platformClock, FUJI_DEVICEID::CLOCK); // APETime compatible, extended for additional return types
 
     // Create a new printer object, setting its output depending on whether we have SD or not
     FileSystem *ptrfs = fnSDFAT.running() ? (FileSystem *)&fnSDFAT : (FileSystem *)&fsFlash;
@@ -337,10 +361,10 @@ void main_setup(int argc, char *argv[])
 
     rs232Printer *ptr = new rs232Printer(ptrfs, ptype);
     fnPrinters.set_entry(0, ptr, ptype, 0);
-    SYSTEM_BUS.addDevice(ptr, FUJI_DEVICEID_PRINTER); // P:
+    SYSTEM_BUS.addDevice(ptr, FUJI_DEVICEID::PRINTER); // P:
 
     rs232Modem *mdm = new rs232Modem(ptrfs, Config.get_modem_sniffer_enabled()); // Config/User selected sniffer enable
-    SYSTEM_BUS.addDevice(mdm, FUJI_DEVICEID_SERIAL); // R:
+    SYSTEM_BUS.addDevice(mdm, FUJI_DEVICEID::SERIAL); // R:
 #endif
 
 #ifdef BUILD_RC2014
@@ -357,36 +381,15 @@ void main_setup(int argc, char *argv[])
     rc2014Printer *ptr = new rc2014Printer(ptrfs, ptype);
     fnPrinters.set_entry(0, ptr, ptype, Config.get_printer_port(0));
 
-    SYSTEM_BUS.addDevice(ptr, (fujiDeviceID_t)(FUJI_DEVICEID_PRINTER + fnPrinters.get_port(0))); // P:
+    SYSTEM_BUS.addDevice(ptr, (fujiDeviceID_t)(FUJI_DEVICEID::PRINTER + fnPrinters.get_port(0))); // P:
 
     sioR = new rc2014Modem(ptrfs, Config.get_modem_sniffer_enabled()); // Config/User selected sniffer enable
-    SYSTEM_BUS.addDevice(sioR, FUJI_DEVICEID_SERIAL); // R:
-
-#endif
-
-#ifdef BUILD_H89
-    theFuji->setup();
-    SYSTEM_BUS.setup();
-
-    FileSystem *ptrfs = fnSDFAT.running() ? (FileSystem *)&fnSDFAT : (FileSystem *)&fsFlash;
-    H89Printer::printer_type ptype = Config.get_printer_type(0);
-    if (ptype == H89Printer::printer_type::PRINTER_INVALID)
-        ptype = H89Printer::printer_type::PRINTER_FILE_TRIM;
-
-    Debug_printf("Creating a default printer using %s storage and type %d\r\n", ptrfs->typestring(), ptype);
-
-    H89Printer *ptr = new H89Printer(ptrfs, ptype);
-    fnPrinters.set_entry(0, ptr, ptype, Config.get_printer_port(0));
-
-    // SYSTEM_BUS.addDevice(ptr, H89_DEVICEID_PRINTER + fnPrinters.get_port(0)); // P:
-
-    // H89R = new H89Modem(ptrfs, Config.get_modem_sniffer_enabled()); // Config/User selected sniffer enable
-    // SYSTEM_BUS.addDevice(H89R, H89_DEVICEID_MODEM); // R:
+    SYSTEM_BUS.addDevice(sioR, FUJI_DEVICEID::SERIAL); // R:
 
 #endif
 
 #ifdef BUILD_ADAM
-    theFuji->setup();
+    SYSTEM_BUS.theFuji->setup();
     SYSTEM_BUS.setup();
     fnSDFAT.create_path("/FujiNet");
 
@@ -395,24 +398,21 @@ void main_setup(int argc, char *argv[])
     adamPrinter::printer_type printer = Config.get_printer_type(0);
     adamPrinter *ptr = new adamPrinter(ptrfs, printer);
     fnPrinters.set_entry(0, ptr, printer, 0);
-    SYSTEM_BUS.addDevice(ptr, FUJI_DEVICEID_PRINTER);
-
-    if (Config.get_printer_enabled())
-        SYSTEM_BUS.enableDevice(FUJI_DEVICEID_PRINTER);
-    else
-        SYSTEM_BUS.disableDevice(FUJI_DEVICEID_PRINTER);
+    SYSTEM_BUS.addDevice(ptr, FUJI_DEVICEID::PRINTER);
+    SYSTEM_BUS.setDeviceEnabled(FUJI_DEVICEID::PRINTER, Config.get_printer_enabled());
+    SYSTEM_BUS.addDevice(&platformClock, FUJI_DEVICEID::CLOCK); // APETime compatible, extended for additional return types
 
 #ifdef VIRTUAL_ADAM_DEVICES
     Debug_printf("Physical Device Scanning...\r\n");
     sioQ = new adamQueryDevice();
 
 #ifndef NO_VIRTUAL_KEYBOARD
-    exists = sioQ->adamDeviceExists(FUJI_DEVICEID_KEYBOARD);
+    exists = sioQ->adamDeviceExists(FUJI_DEVICEID::KEYBOARD);
     if (!exists)
     {
         Debug_printf("Adding virtual keyboard\r\n");
         sioK = new adamKeyboard();
-        SYSTEM_BUS.addDevice(sioK, FUJI_DEVICEID_KEYBOARD);
+        SYSTEM_BUS.addDevice(sioK, FUJI_DEVICEID::KEYBOARD);
     }
     else
         Debug_printf("Physical keyboard found\r\n");
@@ -427,13 +427,13 @@ void main_setup(int argc, char *argv[])
     iwmModem *sioR;
     FileSystem *ptrfs = fnSDFAT.running() ? (FileSystem *)&fnSDFAT : (FileSystem *)&fsFlash;
     sioR = new iwmModem(ptrfs, Config.get_modem_sniffer_enabled());
-    SYSTEM_BUS.addDevice(sioR,iwm_fujinet_type_t::Modem);
+    SYSTEM_BUS.addDevice(sioR, FUJI_DEVICEID::SERIAL);
     iwmPrinter::printer_type ptype = Config.get_printer_type(0);
     iwmPrinter *ptr = new iwmPrinter(ptrfs, ptype);
     fnPrinters.set_entry(0, ptr, ptype, Config.get_printer_port(0));
-    SYSTEM_BUS.addDevice(ptr, iwm_fujinet_type_t::Printer);
+    SYSTEM_BUS.addDevice(ptr, FUJI_DEVICEID::PRINTER);
 
-    theFuji->setup();
+    SYSTEM_BUS.theFuji->setup();
     SYSTEM_BUS.setup(); // save device unit SP address somewhere and restore it after reboot?
 
 #endif /* BUILD_APPLE */
@@ -443,7 +443,7 @@ void main_setup(int argc, char *argv[])
 
     sioR = new macModem(ptrfs, Config.get_modem_sniffer_enabled());
     SYSTEM_BUS.setup();
-    theFuji->setup();
+    SYSTEM_BUS.theFuji->setup();
 
 #endif // BUILD_MAC
 
@@ -631,7 +631,7 @@ void fn_service_loop(void *param)
     // the setup and wifi has been started.
     //
     if (!Config.get_general_config_enabled() && Config.get_config_filename().empty())
-        theFuji->fujicore_mount_all_at_startup();
+        SYSTEM_BUS.theFuji->fujicore_mount_all_at_startup();
 
 #ifdef BUILD_ADAM
     // All devices registered and disks mounted: hand the AdamNet bus to its own
@@ -672,6 +672,39 @@ void fn_service_loop(void *param)
         // (including ADAM PC) services it here from the main loop.
         SYSTEM_BUS.service();
 #endif
+
+#if defined(ESP_PLATFORM) && defined(DEBUG)
+        // Internal DRAM checked every 10s and printed only when it changes: falling free
+        // is a leak, flat free with a decaying largest block is fragmentation. The loop
+        // has no delay, so anything per-iteration is unreadable at bus rates. IntMin is the
+        // lowest internal free since boot, so it catches a dip between two samples.
+        {
+            static unsigned long last_heap_report = 0;
+            static uint32_t last_low = 0, last_total = 0, last_min = 0;
+            static unsigned last_blk = 0;
+            unsigned long now = fnSystem.millis();
+            if (now - last_heap_report >= 10000)
+            {
+                last_heap_report = now;
+                uint32_t low = esp_get_free_internal_heap_size();
+                uint32_t total = esp_get_free_heap_size();
+                unsigned blk = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+                uint32_t low_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+                if (low != last_low || total != last_total || blk != last_blk
+                    || low_min != last_min)
+                {
+                    last_low = low;
+                    last_total = total;
+                    last_blk = blk;
+                    last_min = low_min;
+                    Debug_printv("Low Heap: %lu Heap: %lu MaxIntBlk: %u IntMin: %lu",
+                                 low, total, blk, low_min);
+                }
+            }
+        }
+#endif
+
+        fnClipboard.service();
 
 #ifdef ESP_PLATFORM
         taskYIELD(); // Allow other tasks to run
@@ -717,8 +750,15 @@ extern "C"
 #endif
 #define MAIN_CPUAFFINITY 1
 
-        xTaskCreatePinnedToCore(fn_service_loop, "fnLoop",
-                                MAIN_STACKSIZE, nullptr, MAIN_PRIORITY, nullptr, MAIN_CPUAFFINITY);
+        // Without this task there is no bus service at all; app_main deletes itself
+        // next, so a silent failure here would leave a booted-looking brick.
+        if (xTaskCreatePinnedToCore(fn_service_loop, "fnLoop",
+                                    MAIN_STACKSIZE, nullptr, MAIN_PRIORITY, nullptr, MAIN_CPUAFFINITY) != pdPASS)
+        {
+            Debug_printv("could not create fnLoop task (%u byte stack), free internal/total heap: %lu/%lu",
+                         MAIN_STACKSIZE, esp_get_free_internal_heap_size(), esp_get_free_heap_size());
+            abort();
+        }
 
         // Delete app_main() task since we no longer need it
         vTaskDelete(NULL);

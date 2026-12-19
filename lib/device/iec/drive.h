@@ -1,16 +1,18 @@
 #ifndef DRIVE_H
 #define DRIVE_H
 
-#include "../disk.h"
+#include "FujiDiskDrive.h"
 #include "../fuji/fujiHost.h"
 
 #include <string>
 #include <cstring>
 #include <unordered_map>
+#ifdef ESP_PLATFORM
 #include <esp_rom_crc.h>
+#else
+#include "compat_esp.h"
+#endif
 
-#include "../../bus/iec/IECFileDevice.h"
-#include "../../media/media.h"
 #include "../meatloaf/meatloaf.h"
 #include "../meatloaf/meat_buffer.h"
 #include "../meatloaf/wrappers/iec_buffer.h"
@@ -54,9 +56,9 @@ class iecChannelHandlerFile : public iecChannelHandler
   iecChannelHandlerFile(iecDrive *drive, MStream *stream, int fixLoadAddress = -1);
   virtual ~iecChannelHandlerFile();
 
-  virtual uint8_t readBufferData();
-  virtual uint8_t writeBufferData();
-  virtual MStream *getStream() override { return m_stream; };
+  uint8_t readBufferData() override;
+  uint8_t writeBufferData() override;
+  MStream *getStream() override { return m_stream; };
 
  private:
   MStream  *m_stream;
@@ -217,16 +219,26 @@ class driveMemory
   }
 };
 
-class iecDrive : public IECFileDevice
+class iecDrive : public FujiDiskDrive
 {
  public:
   iecDrive(uint8_t devnum = 0xFF);
   ~iecDrive();
 
-  mediatype_t mount(FILE *f, const char *filename, uint32_t disksize,
-                    disk_access_flags_t access_mode,
-                    mediatype_t disk_type = MEDIATYPE_UNKNOWN);
-  void unmount();
+  error_is_true mount(fnFile *fileh, const char *filename, uint32_t disksize,
+                      disk_access_flags_t access_mode, fujiHost *host = nullptr) override;
+  void unmount() override;
+  bool isMounted() const override { return m_image != nullptr; }
+  mediatype_t mediatype() { return MEDIATYPE_UNKNOWN; }
+
+  struct NewDiskRequest {
+    u16le_t numSectors;
+    u16le_t sectorSize;
+    uint8_t hostSlot;
+    uint8_t deviceSlot;
+    char filename[MAX_FILENAME_LEN];
+  } __attribute__((packed));
+  success_is_true write_blank(fnFile *f, const NewDiskRequest &req);
 
   int     id() { return m_devnr; };
   uint8_t getNumOpenChannels();
@@ -234,53 +246,48 @@ class iecDrive : public IECFileDevice
   void    setStatusCode(uint8_t code, uint8_t trk = 0);
   bool    hasError();
 
-  fujiHost *m_host;
-
   // overriding the IECDevice isActive() function because device_active
   // must be a global variable
   //bool device_active = true;
   //virtual bool isActive() { return device_active; }
 
-  // needed for fujiDevice compatibility
-#ifdef UNUSED
-  bool switched = false; //indicate disk switched condition
-  bool readonly = true;  //write protected
-  fujiHost *host = nullptr;
-#endif /* UNUSED */
-  bool is_config_device = false;
-
- private:
+ protected:
   // open file "name" on channel
-  virtual bool open(uint8_t channel, const char *name);
+  bool open(uint8_t channel, const char *name) override;
 
   // close file on channel
-  virtual void close(uint8_t channel);
+  void close(uint8_t channel) override;
 
   // write bufferSize bytes to file on channel, returning the number of bytes written
   // Returning less than bufferSize signals "cannot receive more data" for this file
-  virtual uint8_t write(uint8_t channel, uint8_t *buffer, uint8_t bufferSize, bool eoi);
+  uint8_t write(uint8_t channel, uint8_t *buffer, uint8_t bufferSize, bool eoi) override;
 
   // read up to bufferSize bytes from file in channel, returning the number of bytes read
   // returning 0 will signal end-of-file to the receiver. Returning 0
   // for the FIRST call after open() signals an error condition
   // (e.g. C64 load command will show "file not found")
-  virtual uint8_t read(uint8_t channel, uint8_t *buffer, uint8_t bufferSize, bool *eoi);
+  uint8_t read(uint8_t channel, uint8_t *buffer, uint8_t bufferSize, bool *eoi) override;
 
   // called when the bus master reads from channel 15 and the status
   // buffer is currently empty. this should populate buffer with an appropriate
   // status message bufferSize is the maximum allowed length of the message
-  virtual void getStatus(char *buffer, uint8_t bufferSize);
+  void getStatus(char *buffer, uint8_t bufferSize) override;
 
   // called when the bus master sends data (i.e. a command) to channel 15
   // command is a 0-terminated string representing the command to execute
   // commandLen contains the full length of the received command (useful if
   // the command itself may contain zeros)
-  virtual void execute(const char *command, uint8_t cmdLen);
+  void execute(const char *command, uint8_t cmdLen) override;
 
   // called on falling edge of RESET line
-  virtual void reset();
+  void reset() override;
 
+ private:
   void set_cwd(std::string path);
+
+  // name a mounted image's handle has in Meatloaf's fnfile:// file system
+  std::string mountName() const { return "drive" + std::to_string(m_devnr); }
+  fnFile *m_image;   // the mounted image's handle, closed on unmount
 
   std::unique_ptr<MFile> m_cwd;   // current working directory
   iecChannelHandler *m_channels[16];

@@ -5,14 +5,20 @@
 #include "Base64Mixin.h"
 #include "HashMixin.h"
 #include "QRMixin.h"
+#include "AppKeyMixin.h"
 
 #include "../fuji/fujiHost.h"
-#include "../fuji/fujiDisk.h"
+#include "../fuji/FujiMediaConfig.h"
+#include "../device/disk.h"
+#include "rom/ROMMedia.h"
 
 #include <string>
 #include <optional>
 #include <map>
 #include <atomic>
+#include <functional>
+#include <variant>
+#include <memory>
 
 #define MAX_HOSTS MAX_HOST_SLOTS
 #define MAX_DISK_DEVICES MAX_MOUNT_SLOTS
@@ -21,12 +27,12 @@
 #define MAX_SSID_LEN 32
 #define MAX_WIFI_PASS_LEN 64
 
-#define MAX_APPKEY_LEN 64
-
 #define READ_DEVICE_SLOTS_DISKS1 0x00
 #define READ_DEVICE_SLOTS_TAPE 0x10
 
 #define STATUS_MOUNT_TIME       0x01
+
+#define FUJI_BOOTDISK diskDrive(0)
 
 #define ADAPTER_CONFIG_FIELDS \
     char ssid[33]; \
@@ -67,23 +73,6 @@ typedef struct
     char password[MAX_WIFI_PASS_LEN];
 } SSIDConfig;
 
-enum appkey_mode : int8_t
-{
-    APPKEYMODE_INVALID = -1,
-    APPKEYMODE_READ = 0,
-    APPKEYMODE_WRITE,
-    APPKEYMODE_READ_256
-};
-
-struct appkey
-{
-    uint16_t creator = 0;
-    uint8_t app = 0;
-    uint8_t key = 0;
-    appkey_mode mode = APPKEYMODE_INVALID;
-    uint8_t reserved = 0;
-} __attribute__((packed));
-
 struct disk_slot
 {
     uint8_t hostSlot;
@@ -100,12 +89,13 @@ struct dirEntryTimestamp {
     uint8_t year, month, day;
     uint8_t hour, minute, second;
 } __attribute__((packed));
+static_assert(sizeof(dirEntryTimestamp) == 6, "dirEntryTimestamp must be 6 bytes");
 
 struct dirEntryDetails {
     dirEntryTimestamp modified;
     uint32_t size;
     uint8_t flags;
-    uint8_t mediatype;
+    mediatype_t mediatype;
 };
 
 // File flags
@@ -114,7 +104,13 @@ enum DET_file_flags_t {
     DET_FF_TRUNC = 0x02,
 };
 
-#ifdef FUJI_MIXINS_ENABLED
+// READ DIRECTORY ENTRY addtl bits
+enum fujiDirFlags_t : uint8_t {
+    FUJI_DIR_FLAG_ADDITIONAL_DATA = 0x80,
+    FUJI_DIR_FLAG_BLOCK_MODE      = 0xC0,
+    FUJI_DIR_BLOCK_GROUP_MASK     = 0x3F,
+};
+
 /* Mixin handling. This allows adding additional commands to a
    fujiDevice without having to mess around with the command handling
    in each subclass. Just add a mixin and add more commands.
@@ -132,6 +128,11 @@ concept FujiPacketLike = requires(T p) {
 static_assert(FujiPacketLike<FUJI_COMMAND_PACKET>,
               "FUJI_COMMAND_PACKET must satisfy FujiPacketLike");
 
+using FujiCommandHandlers = std::unordered_map<
+    fujiCommandID_t,
+    std::function<void(const FUJI_COMMAND_PACKET &)>
+    >;
+
 // This class inherits from all the mixins you list and tries each one in order
 template<typename... FujiDeviceMixins>
 requires FujiPacketLike<FUJI_COMMAND_PACKET>
@@ -142,9 +143,9 @@ class FujiDeviceChain : public FujiDeviceMixins...
         // Try each mixin's processCommand() until one returns true
         return (FujiDeviceMixins::processCommand(packet) || ...);
     }
-    bool checkAllMixins(const FUJI_COMMAND_PACKET &packet) {
+    bool checkAllMixins(fujiCommandID_t command) {
         // Try each mixin's processCommand() until one returns true
-        return (FujiDeviceMixins::recognizesCommand(packet) || ...);
+        return (FujiDeviceMixins::recognizesCommand(command) || ...);
     }
 
  public:
@@ -152,21 +153,26 @@ class FujiDeviceChain : public FujiDeviceMixins...
         return (FujiDeviceMixins::processCommand(packet) || ...);
     }
 };
-#endif // FUJI_MIXINS_ENABLED
 
-class fujiDevice : public virtual virtualDevice, public VDevMigrationWrapper
-#ifdef FUJI_MIXINS_ENABLED
-                 , public FujiDeviceChain<Base64Mixin, HashMixin, QRMixin>
-#endif // FUJI_MIXINS_ENABLED
+class fujiDevice : public virtual virtualDevice,
+                   public FujiDeviceChain<Base64Mixin, HashMixin, QRMixin, AppKeyMixin>
 {
 private:
+    FujiCommandHandlers handlers;
     bool hostMounted[MAX_HOSTS];
 
     void fujicmd_read_directory_block(uint8_t num_pages, uint8_t group_size);
+    void unmount_disks_on_host(uint8_t hostSlot);
+    // Slot images are opened through a host, boot disks directly from a file system
+    using ImageSource = std::variant<fujiHost *, FileSystem *>;
+    error_is_true mount_media(uint8_t deviceSlot, ImageSource source, const std::string &path,
+                              disk_access_flags_t access);
+    success_is_true mount_boot_disk(ImageSource source, const std::string &path);
 
 protected:
     fujiHost _fnHosts[MAX_HOSTS];
-    fujiDisk _fnDisks[MAX_DISK_DEVICES];
+    FujiMediaConfig _mediaConfig[MAX_DISK_DEVICES];
+    std::unique_ptr<FujiDiskDrive> _diskDrives[MAX_DISK_DEVICES];
     const unsigned int _totalDiskDevices;
     const std::string _diskImageExtension;
     const std::optional<std::string> _lobbyDiskURL;
@@ -176,52 +182,68 @@ protected:
         {2, 256}
     };
 
-    appkey _current_appkey;
     int _current_open_directory_slot = -1;
     uint8_t _countScannedSSIDs = 0;
 
     std::atomic<bool> _startup_mount_lock{false};
     unsigned char _active_rotate_slot = 0;
 
-#ifndef FUJI_HASH_MIXIN_ENABLED
-    // FIXME - remove when mixins enabled for all buses
-    Hash::Algorithm algorithm = Hash::Algorithm::UNKNOWN;
-#endif // FUJI_HASH_MIXIN_ENABLED
-
     virtual size_t set_additional_direntry_details(fsdir_entry_t *f, uint8_t *dest,
                                                    uint8_t maxlen) = 0;
     dirEntryDetails _additional_direntry_details(fsdir_entry_t *f);
+    virtual mediatype_t directoryMediaType(const char *filename) = 0;
+
+    // Return nullptr for a file that isn't a ROM, so it goes to the disk drive
+    virtual std::unique_ptr<ROMMedia> openROM(const std::string & /*path*/, fnFile * /*fileh*/,
+                                              fujiHost & /*host*/) { return nullptr; }
+
+    // Slot holding the disk that currently answers as drive 1, or -1 when
+    // fewer than two disks are mounted and rotation is a no-op.
+    virtual int get_rotate_slot();
+
+    // Platform hook for fujicmd_image_rotate(): announce the newly selected
+    // drive 1. Atari speaks it through SAM; everyone else stays quiet.
+    //
+    virtual void announce_rotation(int drive_slot) {}
+
+    // The CONFIG disk that boot mode 0 mounts from flash
+    virtual std::string config_image() { return "/autorun" + _diskImageExtension; }
 
     // ============ Validation of inputs ============
     success_is_true validate_host_slot(uint8_t slot, const char *dmsg=nullptr);
     success_is_true validate_device_slot(uint8_t slot, const char *dmsg = nullptr);
 
+    virtual void fujidev_set_device_fullpath(const FUJI_COMMAND_PACKET &packet) {
+        fujicmd_set_device_filename_success(packet.param(0), packet.param(1),
+                                            (disk_access_flags_t) ((uint8_t)
+                                                                   packet.param(2)));
+    }
+    virtual void fujidev_copy_file(const FUJI_COMMAND_PACKET &packet);
+
 public:
     bool boot_config = true;
-    DISK_DEVICE bootdisk; // special disk drive just for configuration
 
     fujiDevice(unsigned int numDisk, std::string extension,
                std::optional<std::string> lobbyURL);
     virtual void setup() = 0;
     void shutdown() override;
 
-#ifdef FUJI_MIXINS_ENABLED
     // Return true if command was handled here
-    bool processCommand(const FUJI_COMMAND_PACKET &packet) {
-        return tryAllMixins(packet);
-    }
+    bool processCommand(const FUJI_COMMAND_PACKET &packet) override;
     // Return true if command is one that can be handled
-    bool recognizesCommand(const FUJI_COMMAND_PACKET &packet) {
-        return tryAllMixins(packet);
-    }
-#endif // FUJI_MIXINS_ENABLED
+    bool recognizesCommand(fujiCommandID_t command);
 
     fujiHost *get_host(int i) { return &_fnHosts[i]; }
     std::string get_host_prefix(int host_slot) { return _fnHosts[host_slot].get_prefix(); }
 
-    fujiDisk *get_disk(int i) { return &_fnDisks[i]; }
-    virtual DISK_DEVICE *get_disk_dev(int i) { return &_fnDisks[i].disk_dev; }
-    int get_disk_id(int drive_slot) { return _fnDisks[drive_slot].disk_dev.id(); }
+    FujiMediaConfig *mediaConfig(int slot) { return &_mediaConfig[slot]; }
+    FujiDiskDrive *diskDrive(int slot) { return _diskDrives[slot].get(); }
+    // Unchecked: the caller must know which drive class is in the slot
+    template <class Drive>
+    Drive *diskDrive(int slot) { return static_cast<Drive *>(diskDrive(slot)); }
+    fujiDeviceID_t get_disk_id(int drive_slot) {
+        return SYSTEM_BUS.fujiIDForDevice(_diskDrives[drive_slot].get());
+    }
 
     void populate_slots_from_config();
     void populate_config_from_slots();
@@ -238,7 +260,7 @@ public:
     virtual void fujicmd_net_scan_networks();
     void fujicmd_net_scan_result(uint8_t index);
     void fujicmd_net_get_ssid();
-    success_is_true fujicmd_net_set_ssid_success(const char *ssid, const char *password, bool save);
+    success_is_true fujicmd_net_set_ssid_success();
     void fujicmd_net_get_wifi_enabled();
     virtual success_is_true fujicmd_mount_disk_image_success(uint8_t deviceSlot, disk_access_flags_t access_mode);
     success_is_true fujicmd_unmount_disk_image_success(uint8_t deviceSlot);
@@ -250,6 +272,14 @@ public:
     void fujicmd_set_directory_position(uint16_t pos);
     success_is_true fujicore_copy_file_success(uint8_t sourceSlot, uint8_t destSlot, std::string copySpec);
     success_is_true fujicmd_copy_file_success(uint8_t sourceSlot, uint8_t destSlot, std::string copySpec);
+    virtual void fujicmd_new_disk();
+    // The longest NEW DISK request this device accepts.
+    virtual size_t new_disk_request_size() const
+    {
+        return sizeof(PlatformDiskDrive::NewDiskRequest);
+    }
+    // Creates the disk a NEW DISK request of length bytes describes.
+    virtual success_is_true fujicore_new_disk_request_success(uint8_t *request, size_t length);
     virtual void fujicmd_get_adapter_config();
     virtual void fujicmd_get_adapter_config_extended();
     void fujicmd_get_device_filename(uint8_t slot);
@@ -260,32 +290,23 @@ public:
     void fujicmd_read_host_slots();
     void fujicmd_write_host_slots();
     void fujicmd_set_boot_config(bool enable);
-    void fujicmd_set_boot_mode(uint8_t bootMode, mediatype_t disk_type, DISK_DEVICE *disk_dev);
+    void fujicmd_set_boot_mode(uint8_t bootMode);
     void fujicmd_set_host_prefix(uint8_t hostSlot, const char *prefix=nullptr);
     success_is_true fujicmd_unmount_host_success(uint8_t hostSlot);
     void fujicmd_read_device_slots();
     void fujicmd_write_device_slots();
     void fujicmd_status();
 
-    // Move appkey stuff to its own file?
-    virtual void fujicmd_open_app_key();
-    void fujicmd_close_app_key();
-    void fujicmd_write_app_key(uint16_t keylen, uint16_t readlen=0);
-    void fujicmd_read_app_key();
-
     void fujicmd_generate_guid();
+    void fujicmd_random();
 
     // ============ Implementations by fujicmd_ methods ============
     // These are safe to call directly if the bus abstraction
     // (transaction_) doesn't suit the platform.
-    success_is_true fujicore_open_app_key(uint16_t creator, uint8_t app, uint8_t key,
-                                          appkey_mode mode, uint8_t reserved);
     SSIDInfo fujicore_net_scan_result(uint8_t index, bool *err=nullptr);
     SSIDConfig fujicore_net_get_ssid();
     uint8_t fujicore_net_get_wifi_status();
     uint8_t fujicore_net_get_wifi_enabled();
-    int fujicore_write_app_key(std::vector<uint8_t>&& value, int *err=nullptr);
-    virtual std::optional<std::vector<uint8_t>> fujicore_read_app_key();
     success_is_true fujicore_open_directory_success(uint8_t hostSlot, const std::string &dirpath);
     success_is_true fujicore_open_directory_success(uint8_t hostSlot, const std::string &dirpath,
                                                     const std::optional<std::string> &pattern);
@@ -301,14 +322,17 @@ public:
     success_is_true fujicore_mount_host_success(uint8_t hostSlot);
     success_is_true fujicore_mount_all_success();
     success_is_true fujicore_mount_all_at_startup();
+    success_is_true fujicore_new_disk_success(const PlatformDiskDrive::NewDiskRequest &req);
+    // For a request that isn't a PlatformDiskDrive::NewDiskRequest; write fills the new file.
+    success_is_true fujicore_new_disk_success(uint8_t hostSlot, uint8_t deviceSlot,
+                                              const char *filename,
+                                              const std::function<success_is_true(fnFile *)> &write);
     void fujicore_net_scan_networks();
     success_is_true fujicore_net_set_ssid_success(const char *ssid, const char *password, bool save);
 
     // Should be protected but being called by drivewire.cpp
-    virtual void insert_boot_device(uint8_t image_id, mediatype_t disk_type, DISK_DEVICE *disk_dev);
-    void insert_boot_device(std::string boot_img, mediatype_t disk_type, DISK_DEVICE *disk_dev);
+    virtual success_is_true insert_boot_device(uint8_t image_id);
+    success_is_true insert_boot_device(std::string boot_img);
 };
-
-extern fujiDevice *theFuji;
 
 #endif // FUJIDEVICE_H

@@ -27,12 +27,6 @@
 #include "okimate_10.h"
 #include "png_printer.h"
 
-
-
-#define SIO_PRINTERCMD_PUT 0x50
-#define SIO_PRINTERCMD_WRITE 0x57
-#define SIO_PRINTERCMD_STATUS 0x53
-
 constexpr const char * const sioPrinter::printer_model_str[PRINTER_INVALID];
 
 sioPrinter::~sioPrinter()
@@ -77,7 +71,7 @@ void sioPrinter::sio_write(uint8_t aux1, uint8_t aux2)
     }
 
     memset(_buffer, 0, sizeof(_buffer)); // clear _buffer
-    if (SYSTEM_BUS.transaction_get(_buffer, linelen))
+    if (SYSTEM_BUS.transaction_get(_buffer, linelen).is_success())
     {
         if (linelen == 29)
         {
@@ -108,13 +102,12 @@ void sioPrinter::sio_write(uint8_t aux1, uint8_t aux2)
 }
 
 /**
- * Print from CP/M, which is one character...at...a...time...
+ * Print from CP/M, collected into records by the printer emulator.
  */
 void sioPrinter::print_from_cpm(uint8_t c)
 {
     _last_ms = fnSystem.millis();
-    _pptr->provideBuffer()[0] = c;
-    _pptr->process(1, 0, 0);
+    _pptr->cpm_putc(c);
 }
 
 // Status
@@ -246,29 +239,9 @@ void sioPrinter::shutdown()
 */
 sioPrinter::printer_type sioPrinter::match_modelname(std::string model_name)
 {
-    const char *models[PRINTER_INVALID] =
-        {
-            "file printer (RAW)",
-            "file printer (TRIM)",
-            "file printer (ASCII)",
-            "Atari 820",
-            "Atari 822",
-            "Atari 825",
-            "Atari 1020",
-            "Atari 1025",
-            "Atari 1027",
-            "Atari 1029",
-            "Atari XMM801",
-            "Atari XDM121",
-            "Epson 80",
-            "Epson PrintShop",
-            "Okimate 10",
-            "GRANTIC",
-            "HTML printer",
-            "HTML ATASCII printer"};
     int i;
     for (i = 0; i < PRINTER_INVALID; i++)
-        if (model_name.compare(models[i]) == 0)
+        if (model_name.compare(printer_model_str[i]) == 0)
             break;
 
     return (printer_type)i;
@@ -285,15 +258,15 @@ void sioPrinter::sio_process(const FujiSIOPacket &packet)
     {
         switch (packet.command())
         {
-        case SIO_PRINTERCMD_PUT: // Needed by A822 for graphics mode printing
-        case SIO_PRINTERCMD_WRITE:
+        case CMD::PRINTER_PUT: // Needed by A822 for graphics mode printing
+        case CMD::PRINTER_WRITE:
             _lastaux1 = packet.param(0);
             _lastaux2 = packet.param(1);
             _last_ms = fnSystem.millis();
             SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
             sio_write(_lastaux1, _lastaux2);
             break;
-        case SIO_PRINTERCMD_STATUS:
+        case CMD::PRINTER_STATUS:
             _last_ms = fnSystem.millis();
             SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
             sio_status(packet);

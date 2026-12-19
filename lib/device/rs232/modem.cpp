@@ -598,7 +598,7 @@ void rs232Modem::at_handle_wificonnect()
 void rs232Modem::at_handle_port()
 {
     //int port = cmd.substring(6).toInt();
-    int port = std::stoi(cmd.substr(6));
+    int port = util_stoi(cmd.substr(6)).value_or(-1);
     if (port > 65535 || port < 0)
     {
         if (numericResultCode == true)
@@ -644,7 +644,7 @@ void rs232Modem::at_handle_get()
     else
     {
         //port = cmd.substring(portIndex + 1, pathIndex).toInt();
-        port = std::stoi(cmd.substr(portIndex + 1, pathIndex - (portIndex + 1) + 1));
+        port = util_stoi(cmd.substr(portIndex + 1, pathIndex - (portIndex + 1) + 1)).value_or(-1);
     }
     //host = cmd.substring(12, portIndex);
     host = cmd.substr(12, portIndex - 12 + 1);
@@ -654,7 +654,7 @@ void rs232Modem::at_handle_get()
         path = "/";
 
     // Establish connection
-    if (!tcpClient.connect(host.c_str(), port))
+    if (port < 0 || !tcpClient.connect(host.c_str(), port))
     {
         if (numericResultCode == true)
             at_cmd_resultCode(RESULT_CODE_NO_CARRIER);
@@ -714,7 +714,6 @@ void rs232Modem::at_handle_help()
     at_cmd_println(HELPL20);
     at_cmd_println(HELPL21);
     at_cmd_println(HELPL22);
-    at_cmd_println(HELPL23);
     at_cmd_println(HELPL24);
     at_cmd_println(HELPL25);
     at_cmd_println(HELPL26);
@@ -858,9 +857,9 @@ void rs232Modem::at_handle_dial()
         at_cmd_println(":", false);
         at_cmd_println(port);
 
-        int portInt = std::stoi(port);
+        int portInt = util_stoi(port).value_or(-1);
 
-        if (tcpClient.connect(host.c_str(), portInt))
+        if (portInt >= 0 && tcpClient.connect(host.c_str(), portInt))
         {
             tcpClient.setNoDelay(true); // Try to disable naggle
             answered = false;
@@ -1022,7 +1021,6 @@ void rs232Modem::modemCommand()
             "AT+TERM=VT100",
             "AT+TERM=ANSI",
             "AT+TERM=DUMB",
-            "ATCPM",
             "ATPBLIST",
             "ATPBCLEAR",
             "ATPB",
@@ -1250,11 +1248,6 @@ void rs232Modem::modemCommand()
             at_cmd_resultCode(RESULT_CODE_OK);
         else
             at_cmd_println("OK");
-        break;
-    case AT_CPM:
-        modemActive = false;
-        SYSTEM_BUS.getCPM()->init_cpm(modemBaud);
-        SYSTEM_BUS.getCPM()->cpmActive = true;
         break;
     case AT_PHONEBOOKLIST:
         at_handle_pblist();
@@ -1578,7 +1571,7 @@ void rs232Modem::tx(ByteBuffer data)
 
 void rs232Modem::rx(const void *buffer, size_t length)
 {
-    SYSTEM_BUS.sendReplyPacket(_devnum, true, buffer, length);
+    SYSTEM_BUS.sendReplyPacket(id(), true, buffer, length);
 }
 
 void rs232Modem::rx(ByteBuffer data)
@@ -1619,40 +1612,40 @@ void rs232Modem::rs232_process(const FujiBusPacket &packet)
 
         switch (packet.command())
         {
-        case MODEMCMD_CONTROL:
+        case CMD::MODEM_CONTROL:
             SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
             rs232_control();
             break;
-        case MODEMCMD_CONFIGURE:
+        case CMD::MODEM_CONFIGURE:
             SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
             rs232_config();
             break;
-        case MODEMCMD_SET_DUMP:
+        case CMD::MODEM_SET_DUMP:
             SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
             rs232_set_dump(packet.param(0));
             break;
-        case MODEMCMD_LISTEN:
+        case CMD::MODEM_LISTEN:
             rs232_listen(packet.param(0));
             break;
-        case MODEMCMD_UNLISTEN:
+        case CMD::MODEM_UNLISTEN:
             rs232_unlisten();
             break;
-        case MODEMCMD_BAUDRATELOCK:
+        case CMD::MODEM_BAUDRATELOCK:
             rs232_baudlock(packet.param(0), packet.param(1));
             break;
-        case MODEMCMD_AUTOANSWER:
+        case CMD::MODEM_AUTOANSWER:
             rs232_autoanswer(packet.param(0));
             break;
-        case MODEMCMD_STATUS:
+        case CMD::MODEM_STATUS:
             SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
             rs232_status(static_cast<FujiStatusReq>(packet.param(0)));
             break;
-        case MODEMCMD_WRITE:
+        case CMD::MODEM_WRITE:
             SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
             rs232_write(packet.data());
             SYSTEM_BUS.transaction_success();
             break;
-        case MODEMCMD_STREAM:
+        case CMD::MODEM_STREAM:
             SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
             rs232_stream();
             break;

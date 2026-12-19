@@ -10,12 +10,11 @@
 #include <driver/gpio.h>
 #if CONFIG_IDF_TARGET_ESP32S3
 # include <hal/gpio_ll.h>
-#else
-//# include <driver/dac.h>
 #endif
 #include <esp_idf_version.h>
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 #include <esp_chip_info.h>
+#include <esp_random.h>
 #include <hal/gpio_ll.h>
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
@@ -85,8 +84,6 @@
     #define TARGET_PLATFORM_NAME "CX16"
 #elif defined(BUILD_RC2014)
     #define TARGET_PLATFORM_NAME "RC2014"
-#elif defined(BUILD_H89)
-    #define TARGET_PLATFORM_NAME "H89"
 #elif defined(BUILD_COCO)
     #define TARGET_PLATFORM_NAME "COCO"
 #else
@@ -103,7 +100,6 @@ static void IRAM_ATTR card_detect_isr_handler(void *arg)
     // Generic default interrupt handler
     gpio_num_t gpio_num = (gpio_num_t)(int)arg;
     xQueueSendFromISR(card_detect_evt_queue, &gpio_num, NULL);
-    //Debug_printf("INTERRUPT ON GPIO: %d", gpio_num);
 }
 
 static void card_detect_intr_task(void *arg)
@@ -145,8 +141,18 @@ static void setup_card_detect(gpio_num_t pin)
 {
     // Create a queue to handle card detect event from ISR
     card_detect_evt_queue = xQueueCreate(10, sizeof(gpio_num_t));
+    if (card_detect_evt_queue == nullptr)
+    {
+        // The ISR would crash sending to a null queue - skip the whole feature.
+        Debug_printv("could not create card detect queue, SD hot-swap disabled");
+        return;
+    }
     // Start card detect task
-    xTaskCreate(card_detect_intr_task, "card_detect_intr_task", 6144, (void *)pin, 10, NULL);
+    if (xTaskCreate(card_detect_intr_task, "card_detect_intr_task", 6144, (void *)pin, 10, nullptr) != pdPASS)
+    {
+        Debug_printv("could not create card detect task, SD hot-swap disabled");
+        return;
+    }
     // Enable interrupt for card detection
     fnSystem.set_pin_mode(pin, gpio_mode_t::GPIO_MODE_INPUT, SystemManager::pull_updown_t::PULL_NONE, GPIO_INTR_ANYEDGE);
     // Add the card detect handler
@@ -225,7 +231,7 @@ void SystemManager::set_pin_mode(uint8_t pin, gpio_mode_t mode, pull_updown_t pu
 }
 #endif
 
-// from esp32-hal-misc.
+// from esp32-hal-misc.c
 // Set DIGI_LOW or DIGI_HIGH
 void IRAM_ATTR SystemManager::digital_write(uint8_t pin, uint8_t val)
 {
@@ -236,7 +242,7 @@ void IRAM_ATTR SystemManager::digital_write(uint8_t pin, uint8_t val)
 #endif
 }
 
-// from esp32-hal-misc.
+// from esp32-hal-misc.c
 // Returns DIGI_LOW or DIGI_HIGH
 int IRAM_ATTR SystemManager::digital_read(uint8_t pin)
 {
@@ -249,6 +255,11 @@ int IRAM_ATTR SystemManager::digital_read(uint8_t pin)
 }
 
 #ifdef ESP_PLATFORM
+uint32_t SystemManager::random()
+{
+    return esp_random();
+}
+
 // from esp32-hal-misc.c
 unsigned long IRAM_ATTR SystemManager::micros()
 {
@@ -261,12 +272,26 @@ unsigned long IRAM_ATTR SystemManager::millis()
     return (unsigned long)(esp_timer_get_time() / 1000ULL);
 }
 
-// from esp32-hal-misc.
+// from esp32-hal-misc.c
 void SystemManager::delay(uint32_t ms)
 {
     vTaskDelay(ms / portTICK_PERIOD_MS);
 }
 #else
+uint32_t SystemManager::random()
+{
+    /* rand() repeats the same sequence from process start unless seeded */
+    static bool seeded = false;
+
+    if (!seeded)
+    {
+        srand((unsigned)time(NULL));
+        seeded = true;
+    }
+
+    return (uint32_t)rand();
+}
+
 uint64_t SystemManager::micros()
 {
     struct timeval tv;
@@ -288,7 +313,7 @@ void SystemManager::delay(uint32_t ms)
 #endif
 
 #ifdef ESP_PLATFORM
-// from esp32-hal-misc.
+// from esp32-hal-misc.c
 void IRAM_ATTR SystemManager::delay_microseconds(uint32_t us)
 {
     uint32_t start = (uint32_t)esp_timer_get_time();
@@ -319,25 +344,6 @@ void SystemManager::delay_microseconds(uint32_t us)
 #if defined(_WIN32)
 void SystemManager::delay_microseconds(uint32_t us)
 {
-    // a)
-    // HANDLE timer;
-    // LARGE_INTEGER ft;
-
-    // ft.QuadPart = -(10*us); // Convert to 100 nanosecond interval, negative value indicates relative time
-
-    // timer = CreateWaitableTimer(NULL, TRUE, NULL);
-    // SetWaitableTimer(timer, &ft, 0, NULL, NULL, 0);
-    // WaitForSingleObject(timer, INFINITE);
-
-    // CloseHandle(timer);
-
-    // b)
-    // usleep(us);
-
-    // c)
-    // std::this_thread::sleep_for(std::chrono::microseconds(us));
-
-    // d) combination of Sleep and busy-looping
     if (us > 1000000)
     {
         // At least one second. Millisecond resolution is sufficient.
@@ -379,7 +385,7 @@ void SystemManager::delay_microseconds(uint32_t us)
 
 
 #ifdef ESP_PLATFORM
-// from esp32-hal-misc.
+// from esp32-hal-misc.c
 void SystemManager::yield()
 {
     vPortYield();
@@ -812,55 +818,6 @@ size_t SystemManager::copy_file(FileSystem *source_fs, const char *source_filena
     return result;
 }
 
-// From esp32-hal-dac.c
-/*
-void IRAM_ATTR SystemManager::dac_write(uint8_t pin, uint8_t value)
-{
-    if(pin != DAC_CHANNEL_1_GPIO_NUM && pin != DAC_CHANNEL_2_GPIO_NUM)
-        return; // Not a DAC pin
-
-    dac_channel_t dac_chan = pin == DAC_CHANNEL_1_GPIO_NUM ? DAC_CHANNEL_1 : DAC_CHANNEL_2;
-
-    ESP_ERROR_CHECK(dac_output_enable(dac_chan));
-
-    // Disable tone
-    CLEAR_PERI_REG_MASK(SENS_SAR_DAC_CTRL1_REG, SENS_SW_TONE_EN);
-
-    if (dac_chan == DAC_CHANNEL_2)
-    {
-        // Disable channel tone
-        CLEAR_PERI_REG_MASK(SENS_SAR_DAC_CTRL2_REG, SENS_DAC_CW_EN2_M);
-        // Set the DAC value
-        SET_PERI_REG_BITS(RTC_IO_PAD_DAC2_REG, RTC_IO_PDAC2_DAC, value, RTC_IO_PDAC2_DAC_S);   //dac_output
-        // Channel output enable
-        SET_PERI_REG_MASK(RTC_IO_PAD_DAC2_REG, RTC_IO_PDAC2_XPD_DAC | RTC_IO_PDAC2_DAC_XPD_FORCE);
-    }
-    else
-    {
-        // Disable Channel tone
-        CLEAR_PERI_REG_MASK(SENS_SAR_DAC_CTRL2_REG, SENS_DAC_CW_EN1_M);
-        // Set the DAC value
-        SET_PERI_REG_BITS(RTC_IO_PAD_DAC1_REG, RTC_IO_PDAC1_DAC, value, RTC_IO_PDAC1_DAC_S);   //dac_output
-        // Channel output enable
-        SET_PERI_REG_MASK(RTC_IO_PAD_DAC1_REG, RTC_IO_PDAC1_XPD_DAC | RTC_IO_PDAC1_DAC_XPD_FORCE);
-    }
-}
-*/
-/*
-esp_err_t SystemManager::dac_output_disable(dac_channel_t channel)
-{
-    return ::dac_output_disable((::dac_channel_t)channel);
-}
-esp_err_t SystemManager::dac_output_enable(dac_channel_t channel)
-{
-    return ::dac_output_enable((::dac_channel_t)channel);
-}
-esp_err_t SystemManager::dac_output_voltage(dac_channel_t channel, uint8_t dac_value)
-{
-    return ::dac_output_voltage((::dac_channel_t)channel, dac_value);
-}
-*/
-
 uint32_t SystemManager::get_psram_size()
 {
 #ifdef ESP_PLATFORM
@@ -873,8 +830,8 @@ uint32_t SystemManager::get_psram_size()
 }
 
 /*
-    If buffer is NULL, simply returns size of file. Otherwise
-    allocates buffer for reading file contents. Buffer must be managed by caller.
+    If buffer is NULL, returns the file size. Otherwise reads the whole file into buffer,
+    which the caller must size. Returns -1 on error.
 */
 int SystemManager::load_firmware(const char *filename, uint8_t *buffer)
 {
@@ -887,9 +844,16 @@ int SystemManager::load_firmware(const char *filename, uint8_t *buffer)
     }
 
     FILE *f = fsFlash.file_open(filename);
-    size_t file_size = FileSystem::filesize(f);
+    int file_size = 0;
+    if (FileSystem::filesize(f).to(&file_size).is_error())
+    {
+        Debug_println("load_firmware has no usable size");
+        if (f != nullptr)
+            fclose(f);
+        return -1;
+    }
 
-    Debug_printf("load_firmware file size = %u\r\n", (unsigned)file_size);
+    Debug_printf("load_firmware file size = %d\r\n", file_size);
 
     if (buffer == NULL)
     {
@@ -1168,7 +1132,7 @@ void SystemManager::check_hardware_ver()
         a2hasbuffer = true;
         a2no3state = true;
         safe_reset_gpio = GPIO_NUM_4; /* Change Safe Reset GPIO for Rev 1 */
-        /* Enabled the buffer */
+        /* Enable the buffer */
         fnSystem.set_pin_mode(GPIO_NUM_25, gpio_mode_t::GPIO_MODE_OUTPUT, SystemManager::pull_updown_t::PULL_NONE);
         fnSystem.digital_write(GPIO_NUM_25, DIGI_HIGH);
         _hardware_version = 3;
@@ -1235,7 +1199,10 @@ void SystemManager::check_hardware_ver()
     Only Rev0
 */
     _hardware_version = 1;
-    safe_reset_gpio = PIN_BUTTON_C;
+    // The Mac board has no safe-reset button. PIN_BUTTON_C (IO14) is a bus
+    // line here and reads as a permanently held button, and a "short press"
+    // reboots the ESP32, so leave it disconnected.
+    safe_reset_gpio = GPIO_NUM_NC;
     setup_card_detect((gpio_num_t)PIN_CARD_DETECT); // enable SD card detect
 #elif defined(BUILD_IEC)
     /*  Commodore
@@ -1246,7 +1213,9 @@ void SystemManager::check_hardware_ver()
     safe_reset_gpio = PIN_BUTTON_C;
     _hardware_version = 1;
 #   elif defined(PINMAP_IEC_NUGGET)
-    #define NO_BUTTONS
+#      ifndef NO_BUTTONS
+#         define NO_BUTTONS
+#      endif
     _hardware_version = 2;
 #   elif defined(PINMAP_IEC_D32PRO)
     #define NO_BUTTONS
@@ -1316,11 +1285,9 @@ void SystemManager::debug_print_tasks()
 
     for (int i = 0; i < n; i++)
     {
-        // Debug_printf("T%02d %p c%c (%2d,%2d) %4dh %10dr %8s: %s\r\n",
         Debug_printf("T%02d %p (%2d,%2d) %4luh %10lur %8s: %s\r\n",
                      i + 1,
                      pTasks[i].xHandle,
-                     //pTasks[i].xCoreID == tskNO_AFFINITY ? '_' : ('0' + pTasks[i].xCoreID),
                      pTasks[i].uxBasePriority, pTasks[i].uxCurrentPriority,
                      pTasks[i].usStackHighWaterMark,
                      pTasks[i].ulRunTimeCounter,

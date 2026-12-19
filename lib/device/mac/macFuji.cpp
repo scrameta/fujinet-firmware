@@ -6,203 +6,137 @@
 #include "fnConfig.h"
 #include "led.h"
 #include "fnWiFi.h"
-#include "fnFsSPIFFS.h"
 #include "utils.h"
 #include "string_utils.h"
 
+#include <cstring>
 #include <string>
 
-#define DIR_MAX_LEN 40
+#define IMAGE_EXTENSION ".dsk"
 
-macFuji platformFuji;
-macFuji *theFuji = &platformFuji; // Global fuji object.
-
-macFuji::macFuji()
+macFuji::macFuji() : fujiDevice(MAX_DISK_DEVICES, IMAGE_EXTENSION, std::nullopt)
 {
-  Debug_printf("Announcing the MacFuji!!!\n");
-  // Helpful for debugging
-  for (int i = 0; i < MAX_HOSTS; i++)
-  {
-    _fnHosts[i].slotid = i;
-  };
-
+    Debug_printf("Announcing the MacFuji!!!\n");
+    _diskDrives[MAC_FLOPPY_SLOT] = std::make_unique<macFloppy>();
 }
 
-macFloppy *macFuji::bootdisk()
+// Strips a trailing "#N" from filename and returns N, or 0 if there is none
+static int split_archive_entry(char *filename)
 {
-  return _bootDisk;
+    char *hash = strrchr(filename, '#');
+    if (hash == nullptr || hash[1] == '\0' || strspn(hash + 1, "0123456789") != strlen(hash + 1))
+        return 0;
+    int entry = atoi(hash + 1);
+    *hash = '\0';
+    return entry;
 }
 
-// Initializes base settings and adds our devices to the SIO bus
-void macFuji::setup(macBus *macbus)
+success_is_true macFuji::fujicore_mount_disk_image_success(uint8_t deviceSlot,
+                                                           disk_access_flags_t access_mode)
 {
-  // set up Fuji device
-  _mac_bus = macbus;
+    if (validate_device_slot(deviceSlot).is_error())
+        RETURN_ERROR_AS_FALSE();
 
-  _populate_slots_from_config();
+    FujiMediaConfig &disk = _mediaConfig[deviceSlot];
+    int entry = split_archive_entry(disk.filename);
+    std::string path = disk.filename; // before the base prepends the host prefix
+    diskDrive<MacDiskDrive>(deviceSlot)->setArchiveEntry(entry);
 
-  // Disable booting from CONFIG if our settings say to turn it off
-  boot_config = false; // to do - understand?
-
-  // Disable status_wait if our settings say to turn it off
-  status_wait_enabled = false; // to do - understand?
-
-  //  27-aug-23 use something similar for Mac floppy/dcd disks
-   for (int i = MAX_DISK_DEVICES - MAX_FLOPPY_DEVICES -1; i >= 0; i--)
-   {
-     _fnDisks[i].disk_dev.set_disk_number('0' + i);
-    //  _mac_bus->addDevice(&_fnDisks[i].disk_dev, mac_fujinet_type_t::HardDisk);
-   }
-   for (int i = MAX_DISK_DEVICES - 1; i >= MAX_DISK_DEVICES - MAX_FLOPPY_DEVICES; i--)
-   {
-     _fnDisks[MAX_DISK_DEVICES - 1].disk_dev.set_disk_number('0' + i);
-    //  _mac_bus->addDevice(&_fnDisks[i].disk_dev, mac_fujinet_type_t::Floppy);
-   }
-}
-
-
-// Temporary(?) function while we move from old config storage to new
-void macFuji::_populate_slots_from_config()
-{
-    for (int i = 0; i < MAX_HOSTS; i++)
+    success_is_true mounted = fujiDevice::fujicore_mount_disk_image_success(deviceSlot, access_mode);
+    if (entry > 0)
     {
-        if (Config.get_host_type(i) == fnConfig::host_types::HOSTTYPE_INVALID)
-            _fnHosts[i].set_hostname("");
-        else
-            _fnHosts[i].set_hostname(Config.get_host_name(i).c_str());
+        size_t len = strlen(disk.filename);
+        snprintf(disk.filename + len, sizeof(disk.filename) - len, "#%d", entry);
     }
+    if (mounted.is_error())
+        RETURN_ERROR_AS_FALSE();
 
+    // Only an HD20 before the floppy has slots to fan out into
+    if (entry == 0 && deviceSlot < MAC_FLOPPY_SLOT
+        && diskDrive<MacHD20>(deviceSlot)->imageCount() > 1)
+        fan_out_archive(deviceSlot, path, access_mode);
+    RETURN_SUCCESS_AS_TRUE();
+}
+
+// Mounts images 2..N of the archive in deviceSlot into the empty slots right
+// after it, up to the floppy slot. Stops at a taken slot, so a Mount All finds
+// the slots it filled earlier already configured, or when an image does not
+// mount (no PSRAM left, or it cannot go in that slot).
+void macFuji::fan_out_archive(uint8_t deviceSlot, const std::string &path, disk_access_flags_t mode)
+{
+    uint8_t host_slot = _mediaConfig[deviceSlot].host_slot;
+    int images = diskDrive<MacHD20>(deviceSlot)->imageCount();
+    int slot = deviceSlot + 1;
+
+    for (int entry = 2; entry <= images && slot <= MAC_FLOPPY_SLOT; entry++, slot++)
+    {
+        FujiMediaConfig &disk = _mediaConfig[slot];
+        if (disk.host_slot != INVALID_HOST_SLOT)
+            break;
+
+        std::string name = path + "#" + std::to_string(entry);
+        disk.reset(name.c_str(), host_slot, mode);
+        strlcpy(disk.filename, name.c_str(), sizeof(disk.filename));
+        if (fujicore_mount_disk_image_success(slot, mode).is_error())
+        {
+            Debug_printf("\nArchive: image %d of %d did not mount in slot %d, stopping\n", entry, images, slot + 1);
+            disk.reset();
+            break;
+        }
+        Config.store_mount(slot, host_slot, name.c_str(),
+                           (mode & DISK_ACCESS_MODE_WRITE) ? fnConfig::mount_modes::MOUNTMODE_WRITE
+                                                           : fnConfig::mount_modes::MOUNTMODE_READ);
+    }
+    Config.save();
+}
+
+// Initializes base settings and adds our devices to the bus
+void macFuji::setup()
+{
+    populate_slots_from_config();
+
+    // There is no CONFIG disk on the Mac; the web UI is the config.
+    boot_config = false;
+
+    // Slots 0..3 answer as HD20/DCD drives '0'..'3', slot 4 is the floppy.
+    // The Pico protocol identifies drives by these single characters.
     for (int i = 0; i < MAX_DISK_DEVICES; i++)
     {
-        _fnDisks[i].reset();
-
-        if (Config.get_mount_host_slot(i) != HOST_SLOT_INVALID)
-        {
-            if (Config.get_mount_host_slot(i) >= 0 && Config.get_mount_host_slot(i) <= MAX_HOSTS)
-            {
-                strlcpy(_fnDisks[i].filename,
-                        Config.get_mount_path(i).c_str(), sizeof(fujiDisk::filename));
-                _fnDisks[i].host_slot = Config.get_mount_host_slot(i);
-                if (Config.get_mount_mode(i) == fnConfig::mount_modes::MOUNTMODE_WRITE)
-                    _fnDisks[i].access_mode = DISK_ACCESS_MODE_WRITE;
-                else
-                    _fnDisks[i].access_mode = DISK_ACCESS_MODE_READ;
-            }
-        }
-    }
-}
-
-// Temporary(?) function while we move from old config storage to new
-void macFuji::_populate_config_from_slots()
-{
-    for (int i = 0; i < MAX_HOSTS; i++)
-    {
-        fujiHostType htype = _fnHosts[i].get_type();
-        const char *hname = _fnHosts[i].get_hostname();
-
-        if (hname[0] == '\0')
-        {
-            Config.clear_host(i);
-        }
-        else
-        {
-            Config.store_host(i, hname,
-                              htype == HOSTTYPE_TNFS ? fnConfig::host_types::HOSTTYPE_TNFS : fnConfig::host_types::HOSTTYPE_SD);
-        }
+        diskDrive<MacDiskDrive>(i)->setDiskNumber('0' + i);
+        SYSTEM_BUS.addDevice(diskDrive(i), FUJI_DEVICEID::DISK + i);
     }
 
-    for (int i = 0; i < MAX_DISK_DEVICES; i++)
-    {
-        if (_fnDisks[i].host_slot >= MAX_HOSTS || _fnDisks[i].filename[0] == '\0')
-            Config.clear_mount(i);
-        else
-            Config.store_mount(i, _fnDisks[i].host_slot, _fnDisks[i].filename,
-                               (_fnDisks[i].access_mode & DISK_ACCESS_MODE_WRITE) ? fnConfig::mount_modes::MOUNTMODE_WRITE : fnConfig::mount_modes::MOUNTMODE_READ);
-    }
+    SYSTEM_BUS.addDevice(this, FUJI_DEVICEID::FUJINET);
 }
 
-// Mount all
-bool macFuji::mount_all()
+size_t macFuji::set_additional_direntry_details(fsdir_entry_t *f, uint8_t *dest,
+                                                uint8_t maxlen)
 {
-    bool nodisks = true; // Check at the end if no disks are in a slot and disable config
+    struct {
+        dirEntryTimestamp modified;
+        uint32_t size;
+        uint8_t is_dir;
+        uint8_t is_trunc;
+        mediatype_t mediatype;
+    } __attribute__((packed)) custom_details;
+    static_assert(sizeof(custom_details) == 13, "custom_details must be 13 bytes");
+    dirEntryDetails details;
 
-    for (int i = 0; i < MAX_DISK_DEVICES; i++)
-    {
-        fujiDisk &disk = _fnDisks[i];
-        fujiHost &host = _fnHosts[disk.host_slot];
-        char flag[3] = {'r', 0, 0};
+    details = _additional_direntry_details(f);
+    custom_details.modified = details.modified;
+    custom_details.modified.year -= 100;
+    custom_details.size = htole32(details.size);
+    custom_details.is_dir = details.flags & DET_FF_DIR;
+    custom_details.mediatype = details.mediatype;
 
-        if (disk.access_mode & DISK_ACCESS_MODE_WRITE)
-            flag[1] = '+';
+    maxlen -= sizeof(custom_details);
+    // Subtract a byte for a terminating slash on directories
+    if (custom_details.is_dir)
+        maxlen--;
 
-        if (disk.host_slot != 0xFF)
-        {
-            nodisks = false; // We have a disk in a slot
-
-            if (host.mount() == false)
-            {
-                return true;
-            }
-
-            Debug_printf("Selecting '%s' from host #%u as %s on D%u:\n",
-                         disk.filename, disk.host_slot, flag, i + 1);
-
-            disk.fileh = host.file_open(disk.filename, disk.filename, sizeof(disk.filename), flag);
-
-            if (disk.fileh == nullptr)
-            {
-                return true;
-            }
-
-            // We've gotten this far, so make sure our bootable CONFIG disk is disabled
-            boot_config = false;
-
-            // We need the file size for loading XEX files and for CASSETTE, so get that too
-            disk.disk_size = host.file_size(disk.fileh);
-
-            // And now mount it
-            disk.disk_type = disk.disk_dev.mount(disk.fileh, disk.filename, disk.disk_size);
-            disk.disk_dev.readonly = true;
-            if (disk.access_mode & DISK_ACCESS_MODE_WRITE)
-            {
-              disk.disk_dev.readonly = false;
-            }
-        }
-    }
-
-    if (nodisks){
-        // No disks in a slot, disable config
-        boot_config = false;
-    }
-
-    // Go ahead and respond ok
-    return false;
+    custom_details.is_trunc = strlen(f->filename) >= maxlen ? DET_FF_TRUNC : 0;
+    memcpy(dest, &custom_details, sizeof(custom_details));
+    return sizeof(custom_details);
 }
-
-int macFuji::get_disk_id(int drive_slot)
-{
-    return _fnDisks[drive_slot].disk_dev.id();
-}
-
-std::string macFuji::get_host_prefix(int host_slot)
-{
-    return _fnHosts[host_slot].get_prefix();
-}
-
-// Public method to update host in specific slot
-fujiHost *macFuji::set_slot_hostname(int host_slot, char *hostname)
-{
-    _fnHosts[host_slot].set_hostname(hostname);
-    _populate_config_from_slots();
-    return &_fnHosts[host_slot];
-}
-
-// This gets called when we're about to shutdown/reboot
-void macFuji::shutdown()
-{
-    for (int i = 0; i < MAX_DISK_DEVICES; i++)
-        _fnDisks[i].disk_dev.unmount();
-}
-
 
 #endif // BUILD_MAC

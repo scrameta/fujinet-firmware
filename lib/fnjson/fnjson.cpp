@@ -7,7 +7,10 @@
 
 #include "fnjson.h"
 
+#include "../fntext/fn_sanitize.h"
+
 #include <string.h>
+#include <cctype>
 #include <sstream>
 #include <algorithm>
 #include <math.h>
@@ -108,6 +111,7 @@ void FNJSON::setReadQuery(const std::string &queryString, uint8_t queryParam)
 #endif
     _queryString = queryString;
     _queryParam = queryParam;
+    _hasQuery = true;
     _item = resolveQuery();
     _json_bytes_remaining = readValueLen();
 }
@@ -130,17 +134,31 @@ std::string FNJSON::processString(std::string in)
 {
     if (_queryParam & JSON_DELETE_SGML_TAGS)
     {
-        while (in.find("<") != std::string::npos)
+        size_t startpos = 0;
+        while ((startpos = in.find("<", startpos)) != std::string::npos)
         {
-            auto startpos = in.find("<");
-            auto endpos = in.find(">");
+            char next = startpos + 1 < in.size() ? in[startpos + 1] : '\0';
 
-            if (endpos != std::string::npos)
+            if (!std::isalpha(static_cast<unsigned char>(next)) && next != '/' && next != '!')
             {
-                in.erase(startpos, (endpos + 1) - startpos);
+                startpos++;
+                continue;
             }
+
+            auto endpos = in.find(">", startpos);
+
+            if (endpos == std::string::npos)
+                break;
+
+            in.erase(startpos, (endpos + 1) - startpos);
         }
     }
+
+    // Output mode runs first: entity decoding and the ASCII fold are
+    // platform-neutral, and folding to ASCII leaves the remaps below nothing
+    // to do, so the two are alternatives rather than a pipeline.
+    if ((_queryParam & FN_QUERY_OUTPUT_MASK) == FN_QUERY_OUTPUT_ASCII)
+        return fn_sanitize_ascii(in);
 
 #ifdef BUILD_IEC
     // TODO: fix translations. There needs to be the ability to decide if we translate the TRANSMIT to internet and RECEIVE back to the host separately.
@@ -169,26 +187,13 @@ std::string FNJSON::processString(std::string in)
         if (_queryParam & JSON_REMAP_ATASCII_INTERNATIONAL)
         {
             Debug_printf("Applying international charset mapping\r\n");
-            // yes, mapping to international charset
-            std::string mapFrom[] = {"á", "ù", "Ñ", "É", "ç", "ô", "ò", "ì", "£", "ï", "ü", "ä", "Ö", "ú", "ó", "ö", "Ü", "â", "û", "î", "é", "è", "ñ", "ê", "å", "à", "Å", "¡", "Ä", "ß"};
-            std::string mapTo[] = {"\x00", "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07", "\x08", "\x09", "\x0a", "\x0b", "\x0c", "\x0d", "\x0e", "\x0f", "\x10", "\x11", "\x12", "\x13", "\x14", "\x15", "\x16", "\x17", "\x18", "\x19", "\x1a", "\x60", "\x7b", "ss"};
-            int elementCount = sizeof(mapFrom) / sizeof(mapFrom[0]);
-            for (int elementIndex = 0; elementIndex < elementCount; elementIndex++)
-                if (in.find(mapFrom[elementIndex]) != std::string::npos)
-                    in.replace(in.find(mapFrom[elementIndex]), std::string(mapFrom[elementIndex]).size(), mapTo[elementIndex]);
+            in = fn_remap_atari_international(in);
         }
         else
         {
             Debug_printf("Applying umlaut removal mapping\r\n");
-            // no, mapping to normal ASCI (workaround)
-            std::string mapFrom[] = {"Ä", "Ö", "Ü", "ä", "ö", "ü", "ß", "é", "è", "á", "à", "ó", "ò", "ú", "ù"};
-            std::string mapTo[] = {"Ae", "Oe", "Ue", "ae", "oe", "ue", "ss", "e", "e", "a", "a", "o", "o", "u", "u"};
-            int elementCount = sizeof(mapFrom) / sizeof(mapFrom[0]);
-            for (int elementIndex = 0; elementIndex < elementCount; elementIndex++)
-                if (in.find(mapFrom[elementIndex]) != std::string::npos)
-                    in.replace(in.find(mapFrom[elementIndex]), std::string(mapFrom[elementIndex]).size(), mapTo[elementIndex]);
+            in = fn_remap_atari_ascii(in);
         }
-
     }
 #endif
 
@@ -260,11 +265,6 @@ std::string FNJSON::getValue(cJSON *item)
     }
     else if (cJSON_IsObject(item))
     {
-        #ifdef BUILD_IEC
-            // Set line ending when returning multiple values
-            setLineEnding("\x0a");
-        #endif
-
         if (item->child == NULL)
         {
 #ifdef VERBOSE_PROTOCOL
@@ -319,6 +319,32 @@ bool FNJSON::readValue(uint8_t *rx_buf, unsigned short len)
 }
 
 /**
+ * The last query's item as it is in the document: a string's value, otherwise
+ * the item's JSON source. No output mode or remapping.
+ */
+std::optional<std::string> FNJSON::rawValue()
+{
+    if (!_hasQuery)
+        return std::nullopt;
+    if (_item == nullptr)
+        return std::string();
+    if (cJSON_IsString(_item))
+        return std::string(cJSON_GetStringValue(_item));
+
+    char *printed = cJSON_PrintUnformatted(_item);
+    if (printed == nullptr)
+        return std::string();
+    std::string out = printed;
+    cJSON_free(printed);
+    return out;
+}
+
+void FNJSON::setDocument(std::string document)
+{
+    _document = std::move(document);
+}
+
+/**
  * Return requested value length
  */
 int FNJSON::readValueLen()
@@ -336,11 +362,22 @@ bool FNJSON::parse()
 {
     NetworkStatus ns;
 
+    // A new document invalidates the last query and its item.
+    _item = nullptr;
+    _hasQuery = false;
+
     if (_json != nullptr)
     {
         // delete and set to null. we only set a new _json value if the parsebuffer is not empty
         cJSON_Delete(_json);
         _json = nullptr;
+    }
+
+    if (_document)
+    {
+        _parseBuffer = std::move(*_document);
+        _document.reset();
+        return parseBuffer().is_success();
     }
 
     if (_protocol == nullptr)
@@ -368,6 +405,11 @@ bool FNJSON::parse()
 #endif
     }
 
+    return parseBuffer().is_success();
+}
+
+success_is_true FNJSON::parseBuffer()
+{
     fnjson_log_body("recv", _parseBuffer);
 
     // only try and parse the buffer if it has data. Empty response doesn't need parsing.
@@ -381,10 +423,10 @@ bool FNJSON::parse()
 #ifdef VERBOSE_PROTOCOL
         Debug_printf("FNJSON::parse() - Could not parse JSON, parseBuffer length: %d\r\n", (int)_parseBuffer.size());
 #endif
-        return false;
+        RETURN_ERROR_AS_FALSE();
     }
 
-    return true;
+    RETURN_SUCCESS_AS_TRUE();
 }
 
 bool FNJSON::status(NetworkStatus *s)

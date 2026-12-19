@@ -20,8 +20,6 @@ FileSystemFTP::FileSystemFTP()
     Debug_printf("FileSystemFTP::ctor\n");
     _ftp = nullptr;
     _url = nullptr;
-    // invalidate _last_dir
-    _last_dir[0] = '\0';
 }
 
 FileSystemFTP::~FileSystemFTP()
@@ -29,7 +27,6 @@ FileSystemFTP::~FileSystemFTP()
     Debug_printf("FileSystemFTP::dtor\n");
     if (_started)
     {
-        _dircache.clear();
         _ftp->logout();
     }
     if (_ftp != nullptr)
@@ -56,7 +53,7 @@ success_is_true FileSystemFTP::start(const char *url, const char *user, const ch
         RETURN_ERROR_AS_FALSE();
     }
 
-    _url = PeoplesUrlParser::parseURL(url);
+    _url = std::make_unique<PeoplesUrlParser>(url);
     if (!_url->isValidUrl())
     {
         Debug_printf("FileSystemFTP::start() - failed to parse URL \"%s\"\n", url);
@@ -89,8 +86,8 @@ success_is_true FileSystemFTP::start(const char *url, const char *user, const ch
 
 bool FileSystemFTP::exists(const char *path)
 {
-    if (!ensure_connected() || path == nullptr)
-        RETURN_ERROR_AS_FALSE();
+    if (ensure_connected().is_error() || path == nullptr)
+        return false;
     // TODO
     Debug_printf("FileSystemFTP::exists(\"%s\")\n", path);
 
@@ -100,7 +97,7 @@ bool FileSystemFTP::exists(const char *path)
     if (res != FUJI_ERROR::NONE)  // open_directory returns FUJI_ERROR::NONE on success
     {
         Debug_printf("Path does not exist\n");
-        RETURN_ERROR_AS_FALSE();
+        return false;
     }
 
     // Read at least one entry to confirm it exists
@@ -123,7 +120,6 @@ success_is_true FileSystemFTP::remove(const char *path)
     Debug_printf("FileSystemFTP::remove(\"%s\")\n", path);
 
     // Attempt to delete the file
-    // delete_file returns FALSE on success, TRUE on error
     if (_ftp->delete_file(path) == FUJI_ERROR::NONE)
     {
         Debug_printf("File deleted successfully\n");
@@ -142,7 +138,6 @@ success_is_true FileSystemFTP::rename(const char *pathFrom, const char *pathTo)
     Debug_printf("FileSystemFTP::rename(\"%s\" -> \"%s\")\n", pathFrom, pathTo);
 
     // Attempt to rename the file
-    // rename_file returns FALSE on success, TRUE on error
     if (_ftp->rename_file(pathFrom, pathTo) == FUJI_ERROR::NONE)
     {
         Debug_printf("File renamed successfully\n");
@@ -173,12 +168,12 @@ FileHandler *FileSystemFTP::cache_file(const char *path, const char *mode)
     Debug_printf("FileSystemFTP::cache_file(\"%s\", \"%s\")\n", path, mode);
 
     // Try SD cache first
-    FileHandler *fh = FileCache::open(_url->mRawUrl.c_str(), path, mode);
+    FileHandler *fh = FileCache::open(_url->getFullURL().c_str(), path, mode);
     if (fh != nullptr)
         return fh; // cache hit, done
 
     // Create new cache file (starts in memory)
-    fc_handle *fc = FileCache::create(_url->mRawUrl.c_str(), path);
+    fc_handle *fc = FileCache::create(_url->getFullURL().c_str(), path);
     if (fc == nullptr)
         return nullptr;
 
@@ -286,7 +281,7 @@ FileHandler *FileSystemFTP::cache_file(const char *path, const char *mode)
 
 bool FileSystemFTP::is_dir(const char *path)
 {
-    if (!ensure_connected() || path == nullptr)
+    if (ensure_connected().is_error() || path == nullptr)
         return false;
 
     Debug_printf("FileSystemFTP::is_dir(\"%s\")\n", path);
@@ -353,7 +348,6 @@ success_is_true FileSystemFTP::mkdir(const char* path)
     Debug_printf("FileSystemFTP::mkdir(\"%s\")\n", path);
 
     // Attempt to create the directory
-    // make_directory returns FALSE on success, TRUE on error
     if (_ftp->make_directory(path) == FUJI_ERROR::NONE)
     {
         Debug_printf("Directory created successfully\n");
@@ -372,7 +366,6 @@ success_is_true FileSystemFTP::rmdir(const char* path)
     Debug_printf("FileSystemFTP::rmdir(\"%s\")\n", path);
 
     // Attempt to remove the directory
-    // remove_directory returns FALSE on success, TRUE on error
     if (_ftp->remove_directory(path) == FUJI_ERROR::NONE)
     {
         Debug_printf("Directory removed successfully\n");
@@ -389,93 +382,40 @@ bool FileSystemFTP::dir_exists(const char* path)
     return is_dir(path);
 }
 
-success_is_true FileSystemFTP::dir_open(const char  *path, const char *pattern, uint16_t diropts)
+success_is_true FileSystemFTP::fill_dircache(const char *path)
 {
-    if (!ensure_connected())
-        RETURN_ERROR_AS_FALSE();
+    // List FTP directory
+    fujiError_t res;
+    res = _ftp->open_directory(path, "");
 
-    Debug_printf("FileSystemFTP::dir_open(\"%s\", \"%s\", %u)\n", path ? path : "", pattern ? pattern : "", diropts);
-
-    if (path == nullptr)
-        RETURN_ERROR_AS_FALSE();
-
-    if (strcmp(_last_dir, path) == 0 && !_dircache.empty())
+    if (res != FUJI_ERROR::NONE)
     {
-        Debug_printf("Use directory cache\n");
+        Debug_printf("Failed to open directory\n");
+        RETURN_ERROR_AS_FALSE();
     }
-    else
+
+    // Populate directory cache with entries
+    string filename;
+    long filesz;
+    bool is_dir;
+    fsdir_entry fs_de;
+
+    while (_ftp->read_directory(filename, filesz, is_dir) == FUJI_ERROR::NONE)
     {
-        Debug_printf("Fill directory cache\n");
+        // skip hidden
+        if (filename[0] == '.')
+            continue;
 
-        _dircache.clear();
-        // invalidate _last_dir
-        _last_dir[0] = '\0';
-
-        // List FTP directory
-        fujiError_t res;
-        res = _ftp->open_directory(path, "");
-
-        if (res != FUJI_ERROR::NONE)
-        {
-            Debug_printf("Failed to open directory\n");
+        fs_de = fsdir_entry();
+        strlcpy(fs_de.filename, filename.c_str(), sizeof(fs_de.filename));
+        fs_de.isDir = is_dir;
+        fs_de.size = (uint32_t)filesz;
+        fs_de.modified_time = 0; // TODO
+        if (_dircache->add_entry(fs_de).is_error())
             RETURN_ERROR_AS_FALSE();
-        }
-
-        // Remember last visited directory
-        strlcpy(_last_dir, path, MAX_PATHLEN);
-
-        // Populate directory cache with entries
-        string filename;
-        long filesz;
-        bool is_dir;
-        fsdir_entry *fs_de;
-
-        // get first directory entry
-        res = _ftp->read_directory(filename, filesz, is_dir);
-        while(res == FUJI_ERROR::NONE)
-        {
-            // skip hidden (must still advance to next entry, else infinite loop)
-            if (filename[0] == '.')
-                continue;
-                // new dir entry
-
-            fs_de = &_dircache.new_entry();
-                // set entry members
-            // set entry members
-            strlcpy(fs_de->filename, filename.c_str(), sizeof(fs_de->filename));
-            fs_de->isDir = is_dir;
-            fs_de->size = (uint32_t)filesz;
-            fs_de->modified_time = 0; // TODO
-
-            // get next
-            res = _ftp->read_directory(filename, filesz, is_dir);
-        }
     }
-
-    // Apply pattern matching filter and sort entries
-    _dircache.apply_filter(pattern, diropts);
 
     RETURN_SUCCESS_AS_TRUE();
-}
-
-fsdir_entry *FileSystemFTP::dir_read()
-{
-    return _dircache.read();
-}
-
-void FileSystemFTP::dir_close()
-{
-    // _dircache.clear();
-}
-
-uint16_t FileSystemFTP::dir_tell()
-{
-    return _dircache.tell();
-}
-
-success_is_true FileSystemFTP::dir_seek(uint16_t pos)
-{
-    return _dircache.seek(pos);
 }
 
 success_is_true FileSystemFTP::keep_alive()

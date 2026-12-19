@@ -11,9 +11,10 @@ option(CONFIG_JLP "Enable JLP" ON)
 option(CONFIG_ECS_AUDIO "Enable ECS audio" OFF)
 option(CONFIG_INTELLIVOICE "Enable Intellivoice" OFF)
 
+# FujiNet needs the USB CDC link to the ESP32-S3 in Release too
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-   set(CONFIG_USB_DEVICE 0)
-   set(MAX_ROM_SIZE 1024*228)    # ~456 kb
+   set(CONFIG_USB_DEVICE 1)
+   set(MAX_ROM_SIZE 1024*225)    # ~450 kb
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")

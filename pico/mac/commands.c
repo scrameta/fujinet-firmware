@@ -4,10 +4,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-//#define FLOPPY
 #undef FLOPPY
 #undef DCD
-//#define DCD
 
 #include <stdio.h>
 #include <string.h>
@@ -31,14 +29,14 @@
 #include "dcd_commands.pio.h"
 #include "dcd_read.pio.h"
 #include "dcd_write.pio.h"
+#include "gcr_capture.pio.h"
 
-// define GPIO pins
 #define UART_TX_PIN 4
 #define UART_RX_PIN 5
 #define EN0
 #define EN1
-#define ENABLE      11 // was 7 - swap order of CA and EN
-#define MCI_CA0     6  // was 8 - move CA down to EN
+#define ENABLE      11
+#define MCI_CA0     6
 #define MCI_WR      15
 #define ECHO_IN     21
 #define TACH_OUT    21
@@ -69,7 +67,6 @@ uint pio_dcd_cmd_offset;
 
 void pio_commands(PIO pio, uint sm, uint offset, uint pin);
 void pio_echo(PIO pio, uint sm, uint offset, uint in_pin, uint out_pin, uint num_pins);
-// void pio_latch(PIO pio, uint sm, uint offset, uint in_pin, uint out_pin);
 void pio_mux(PIO pio, uint sm, uint offset, uint in_pin, uint mux_pin);
 void pio_enand(PIO pio, uint sm, uint offset, uint in_pin, uint out_pin);
 void pio_dcd_commands(PIO pio, uint sm, uint offset, uint pin);
@@ -81,10 +78,30 @@ void set_num_dcd();
  * HERE IS UART SETUP
 */
 #define UART_ID uart1
-#define BAUD_RATE 2000000 //230400 //115200
+#define BAUD_RATE 2000000
 #define DATA_BITS 8
 #define STOP_BITS 1
 #define PARITY UART_PARITY_NONE
+
+
+/**
+ * Missing bytes are left as they were, so pre-clear buf. Bounded so that an
+ * ESP32 reset mid-transfer cannot hang the Pico.
+ */
+static size_t esp_read_timeout(uint8_t *buf, size_t len, uint32_t timeout_ms)
+{
+  size_t n = 0;
+  while (n < len)
+  {
+    if (!uart_is_readable_within_us(UART_ID, timeout_ms * 1000))
+    {
+      printf("\nESP32 read timeout: %u of %u bytes", (unsigned)n, (unsigned)len);
+      break;
+    }
+    buf[n++] = uart_getc(UART_ID);
+  }
+  return n;
+}
 
 void setup_esp_uart()
 {
@@ -105,6 +122,11 @@ uint32_t b[12];
     char c;
     char current_track;
 uint64_t last_time = 0;
+uint64_t motor_on_time = 0;
+uint64_t motor_off_time = 0;
+bool settling = false; // head stepped, track not yet loaded on the ESP32
+uint64_t enable_high_since = 0;
+#define SPINUP_US (350 * 1000)
 uint32_t olda;
 uint32_t active_disk_number;
 uint num_dcd_drives;
@@ -115,29 +137,9 @@ uint num_dcd_drives;
 
 __aligned(32) bool latch_lut[24];
 
-// latches stored at bool LUT's. Floppy is 16 bits and dcd is 8 bits,
-// represented by bool in array. Array is addressed via DMA using following addresses:
-
+// One bool per latch bit, fetched by DMA at:
 // 0b0xxxx   0..15 is floppy
-// 0b10xxx  16..24 is dcd
-
-// the dcd latch is the same for all the dcd drives - no unique info
-// floppy latches have many unique settings (e.g., CSTIN, TK0, SIDES)
-// so if we add the internal floppy, we need another 16 values.
-// if we add another address bit using the internal ENABLE line
-// then we can expand the lut to 24+16 = 40 bools (aligned to 64 bytes)
-// floppy is 16 bits and dcd is 8 bits
-// 0b00xxxx   0..15 is internal floppy
-// 0b01xxxx  16..31 is unassigned
-// 0b10xxxx  32..47 is external floppy
-// 0b110xxx  48..55 is dcd
-// 0b111xxx  56..63 is unassigned 
-//
-// this means putting the internal ENABLE on pin DISKFLAG+1 = 13
-// or rather move CA0 down to 6 and put the two ENABLES above DISKFLAG
-//
-// not sure if there's enough SM instructions left to force a floppy type when 
-// the internal ENABLE is activated
+// 0b10xxx  16..23 is dcd, shared by all the DCD drives
 
 /**
  * 800 KB GCR Drive
@@ -187,21 +189,21 @@ DCDDATA	Communication channel from DCD device to Macintosh
 
 // info from Apple Computer Drawing Number 699-0452-A
 enum latch_bits {
-    DIRTN = 0,      // 0 !DIRTN	     This signal sets the direction of head motion. A zero sets direction toward the center of the disk and a one sets direction towards outer edge. When IENBL is high IDIRTN is set to zero. Change of !DIRTN command is not allowed during head movement nor head settlying time.
-    STEP,           // 1 !STEP	     At the falling edge of this signal the destination track counter is counted up or down depending on the ID'IIRTN level. After the destination counter in the drive received the falling edge of !STEP, the drive sets !STEP to high.
-    MOTORON,        // 2 !MOTORON	 When this signal is set to low, the disk motor is turned on. When IENBL is high, /MOTORON is set to high.
-    EJECT,          // 3 EJECT       At the rising edge of the LSTRB, EJECT is set to high and the ejection operation starts. EJECT is set to low at rising edge of ICSTIN or 2 sec maximum after rising edge of EJECT. When power is turned on, EJECT is set to low.
+    DIRTN = 0,      // 0 !DIRTN	     This signal sets the direction of head motion. A zero sets direction toward the center of the disk and a one sets direction towards outer edge. When !ENBL is high !DIRTN is set to zero. Change of !DIRTN command is not allowed during head movement nor head settling time.
+    STEP,           // 1 !STEP	     At the falling edge of this signal the destination track counter is counted up or down depending on the !DIRTN level. After the destination counter in the drive received the falling edge of !STEP, the drive sets !STEP to high.
+    MOTORON,        // 2 !MOTORON	 When this signal is set to low, the disk motor is turned on. When !ENBL is high, /MOTORON is set to high.
+    EJECT,          // 3 EJECT       At the rising edge of the LSTRB, EJECT is set to high and the ejection operation starts. EJECT is set to low at rising edge of !CSTIN or 2 sec maximum after rising edge of EJECT. When power is turned on, EJECT is set to low.
     DATA0,          // 4             read data - not from latch but comes from RMT device
     na0101,         // 5             not assigned in latch
     SINGLESIDE,     // 6 !SINGLESIDE A status bit which is read as one for double sided drive.
     DRVIN,          // 7 !DRVIN      This status bit is read as a zero only if the selected drive is connected to the host computer.
     CSTIN,          // 8 !CSTIN      This status bit is read as a zero only when a diskette is in the drive or when the mechanism for ejection and insertion is at the disk-in position without diskette.
     WRTPRT,         // 9 !WRTPRT     This status bit is read as a zero only when a write protected diskette is in the drive or no diskette is inserted in the drive.
-    TKO,            // a !TKO        This status bit is read as a zero when a head is on track 00 or outer position of track 00. NOTE: rrKO is an output signal of a latch whose status is decided by the track 00 sensor only while the drive is not in power save mode.
+    TKO,            // a !TKO        This status bit is read as a zero when a head is on track 00 or outer position of track 00. NOTE: !TK0 is an output signal of a latch whose status is decided by the track 00 sensor only while the drive is not in power save mode.
     TACH,           // b             tachometer - generated by the RP2040 clock device
     DATA1,          // c             read data - not from latch but comes from RMT device
     na1101,         // d             not assigned in latch
-    READY,          // e !READY      This status line is used to indicate that the host system can read the recorded data on the disk or write data to the disk. IREADY is a zero when the head position is settled on disired track, motor is at the desired speed, and a diskette is in the drive.
+    READY,          // e !READY      This status line is used to indicate that the host system can read the recorded data on the disk or write data to the disk. !READY is a zero when the head position is settled on desired track, motor is at the desired speed, and a diskette is in the drive.
     REVISED         // f REVISED     This status line is used to indicate that the interface definition of the connected external drive. When REVISED is a one, the drive Part No. will be 699-0326 or when REVISED is a zero, the drive Part No. will be 699-0285.
 };
 
@@ -233,45 +235,35 @@ void dcd_assert_hshk()
 {                   // State	CA2	  CA1	  CA0	  HOST	HOFF	RESET	RD Function
   dcd_clr_latch(2); // 2	    Low	  High	Low	  Low	  Low	  Low	  !HSHK
   dcd_clr_latch(3); // 3	    Low	  High	High	High	Low	  Low	  !HSHK
-  // pio_sm_put_blocking(pioblk_rw, SM_LATCH, dcd_get_latch()); // send the register word to the PIO
 }
 
 void dcd_deassert_hshk()
 {                   // State	CA2	  CA1	  CA0	  HOST	HOFF	RESET	RD Function
   dcd_set_latch(2); // 2	    Low	  High	Low	  Low	  Low	  Low	  !HSHK
   dcd_set_latch(3); // 3	    Low	  High	High	High	Low	  Low	  !HSHK
-  // pio_sm_put_blocking(pioblk_rw, SM_LATCH, dcd_get_latch()); // send the register word to the PIO
 }
 
 void preset_latch()
 {
   for (int i = 0; i < 16; i++)
   {
-    // latch_lut[i] = true;
     set_latch(i);
   }
   // set up like an empty floppy
-    // latch =-1;
-    // clr_latch(DIRTN);
-    // set_latch(STEP);
-    // set_latch(MOTORON);
     clr_latch(EJECT);
-    // set_latch(na0101); // to contrast to DCD, but this is SUPERDRIVE
-    clr_latch(SINGLESIDE); // clear it to start so in constrast with DCD if necessary
+    set_latch(SINGLESIDE); // SIDES: we emulate an 800K double-sided drive; the Mac ROM
+                           // sizes the drive at boot, so this must not depend on the disk
+    clr_latch(na0101);     // SUPERDRIVE low: with it high the ROM identifies us as an FDHD
+                           // SuperDrive and boots through the MFM-capable path, which fails
     clr_latch(DRVIN); // low because the drive is present
-    // set_latch(CSTIN); // no disk in drive
+    clr_latch(na1101); // CA2:1 CA1:0 CA0:1 SEL:1 is "MFM mode on" for the ROM's drive
+                       // model; low on a GCR-only 800K drive
     clr_latch(WRTPRT);
-    // set_latch(TKO);
-    // set_latch(READY);
-    // set_latch(REVISED);   // my mac plus revised looks set
-    // for (int i=0; i<16; i++)
-    //   printf("\nlatch bit %02d = %d",i, latch_val(i));
     printf("\nFloppy Latch: %04x", get_latch());
 }
 
 void dcd_preset_latch()
 {
-  // dcd_latch = 0;
                     // State	CA2	  CA1	  CA0	  HOST	HOFF	RESET	RD Function
   dcd_clr_latch(0); // 0	    Low	  Low	  Low	  High	High	Low	  Data
   dcd_clr_latch(1); // 1	    Low	  Low	  High	High	Low	  Low	  Data
@@ -284,6 +276,74 @@ void dcd_preset_latch()
   printf("\nDCD Latch: %02x", dcd_get_latch());
 }
 
+/**
+ * Status-select trace: the RD sources the Mac selects (CA2/CA1/CA0/SEL), phase
+ * commands and ESP32 events, dumped on motor off and eject.
+ */
+#define TRACE_LEN 1024
+struct trace_ent { uint8_t what; uint32_t t; };
+static struct trace_ent trace_ring[TRACE_LEN];
+static uint16_t trace_head = 0, trace_tail = 0;
+static uint8_t trace_last_sel = 0xff;
+
+static const char *sel_names[16] = {
+  "DIRTN", "STEP", "MOTORON", "EJECT", "RDDATA0", "SUPERDRIVE", "SIDES", "DRVIN",
+  "CSTIN", "WRPROT", "TK0", "TACH", "RDDATA1", "+", "READY", "REVISED"};
+
+static inline void trace_put(uint8_t what)
+{
+  trace_ring[trace_head].what = what;
+  trace_ring[trace_head].t = time_us_32();
+  trace_head = (trace_head + 1) % TRACE_LEN;
+  if (trace_head == trace_tail)
+    trace_tail = (trace_tail + 1) % TRACE_LEN; // overwrite oldest
+}
+
+// call often: samples CA0..CA2 (GPIO 6..8) and SEL (GPIO 9), the same pins the
+// latch PIO decodes, and records a change of the selected status line
+static inline void trace_sel(void)
+{
+  uint8_t sel = (gpio_get_all() >> MCI_CA0) & 0x0f;
+  if (sel != trace_last_sel)
+  {
+    trace_last_sel = sel;
+    trace_put(sel);
+  }
+}
+
+// Dumping a full ring takes long enough over USB to stall the command loop,
+// so it is off by default: type 't' on the Pico's USB console to toggle it.
+static bool trace_verbose = false;
+
+static void trace_dump(const char *why)
+{
+  uint32_t t_prev = 0;
+  int n = 0;
+  if (!trace_verbose)
+  {
+    trace_tail = trace_head; // discard, keep the ring fresh
+    return;
+  }
+  printf("\n--- status trace (%s) ---", why);
+  while (trace_tail != trace_head)
+  {
+    struct trace_ent *e = &trace_ring[trace_tail];
+    trace_tail = (trace_tail + 1) % TRACE_LEN;
+    uint32_t dt = t_prev ? e->t - t_prev : 0;
+    t_prev = e->t;
+    if (e->what & 0x80)
+      printf("\n+%6lu cmd %d (%s)", (unsigned long)dt, e->what & 0x0f,
+             (e->what & 0x0f) < 8 ? "" : "sel1");
+    else if (e->what & 0x40)
+      printf("\n+%6lu esp '%c'", (unsigned long)dt, e->what & 0x3f ? (e->what & 0x3f) + 0x40 : '?');
+    else
+      printf("\n+%6lu rd %s", (unsigned long)dt, sel_names[e->what & 0x0f]);
+    if (++n >= TRACE_LEN)
+      break;
+  }
+  printf("\n--- end trace (%d entries) latch %04x ---", n, get_latch());
+}
+
 void set_tach_freq(char c, char wobble)
 {
   const int tach_lut[5][3] = {{0, 15, 394},
@@ -292,38 +352,160 @@ void set_tach_freq(char c, char wobble)
                             {48, 63, 525},
                             {64, 79, 590}};
   
-  // To configure a clock, we need to know the following pieces of information:
-  // The frequency of the clock source
-  // The mux / aux mux position of the clock source
-  // The desired output frequency
-  // use 125 MHZ PLL as a source
   
+  static uint32_t last_div = 0;
+
   for (int i = 0; i < 5; i++)
   {
     if ((c >= tach_lut[i][0]) && (c <= tach_lut[i][1]))
-      clock_gpio_init_int_frac(TACH_OUT, CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLK_SYS, 125 * MHZ / (tach_lut[i][2]+wobble), 0);
+    {
+      uint32_t div = 125 * MHZ / (tach_lut[i][2] + wobble);
+      // reprogramming the clock output restarts it, so only on a zone change
+      if (div != last_div)
+      {
+        clock_gpio_init_int_frac(TACH_OUT, CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLK_SYS, div, 0);
+        last_div = div;
+      }
+    }
+  }
+}
+
+/**
+ * Floppy write capture. In floppy mode SM_DCD_READ runs gcr_capture on the
+ * same WR pin instead of dcd_read; PIO0 has no room for both. DMA drains the
+ * bits into a 4 KB ring and the main loop forwards non-idle stretches to the
+ * ESP32 as 'w' <len> <bytes> frames, closed by 'w' 0. An idle line decodes as
+ * 0x00 bytes, so a run of them ends a write.
+ */
+#define CAP_RING_BITS 12
+#define CAP_RING_SIZE (1 << CAP_RING_BITS)
+static uint8_t __attribute__((aligned(CAP_RING_SIZE))) cap_ring[CAP_RING_SIZE];
+static int chan_cap = -1;
+static uint32_t cap_tail = 0;
+static bool capture_loaded = false;   // gcr_capture program is in PIO0 (else dcd_read)
+static bool floppy_writable = false;  // ESP32 said the mounted disk may be written
+static bool cap_in_frame = false;
+static int cap_zero_run = 0;
+static uint8_t cap_chunk[64];
+static int cap_chunk_len = 0;
+uint pio_capture_offset;
+
+static void capture_start(void)
+{
+  if (capture_loaded)
+    return;
+  pio_sm_set_enabled(pioblk_read_only, SM_DCD_READ, false);
+  pio_remove_program(pioblk_read_only, &dcd_read_program, pio_read_offset);
+  pio_capture_offset = pio_add_program(pioblk_read_only, &gcr_capture_program);
+  gcr_capture_program_init(pioblk_read_only, SM_DCD_READ, pio_capture_offset, MCI_WR);
+  pio_sm_exec(pioblk_read_only, SM_DCD_READ, pio_encode_set(pio_y, gpio_get(MCI_WR) ? 1 : 0));
+  pio_sm_clear_fifos(pioblk_read_only, SM_DCD_READ);
+
+  if (chan_cap < 0)
+    chan_cap = dma_claim_unused_channel(true);
+  dma_channel_config c = dma_channel_get_default_config(chan_cap);
+  channel_config_set_read_increment(&c, false);
+  channel_config_set_write_increment(&c, true);
+  channel_config_set_ring(&c, true, CAP_RING_BITS);
+  channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+  channel_config_set_dreq(&c, pio_get_dreq(pioblk_read_only, SM_DCD_READ, false));
+  dma_channel_configure(chan_cap, &c, cap_ring, &pioblk_read_only->rxf[SM_DCD_READ], 0xFFFFFFFF, true);
+  cap_tail = 0;
+  cap_in_frame = false;
+  cap_chunk_len = 0;
+  cap_zero_run = 0;
+  pio_sm_set_enabled(pioblk_read_only, SM_DCD_READ, true);
+  capture_loaded = true;
+}
+
+static void capture_stop(void)
+{
+  if (!capture_loaded)
+    return;
+  pio_sm_set_enabled(pioblk_read_only, SM_DCD_READ, false);
+  if (chan_cap >= 0)
+    dma_channel_abort(chan_cap);
+  pio_remove_program(pioblk_read_only, &gcr_capture_program, pio_capture_offset);
+  pio_read_offset = pio_add_program(pioblk_read_only, &dcd_read_program);
+  pio_dcd_read(pioblk_read_only, SM_DCD_READ, pio_read_offset, MCI_WR);
+  capture_loaded = false;
+}
+
+static void cap_flush_chunk(void)
+{
+  if (cap_chunk_len == 0)
+    return;
+  uart_putc_raw(UART_ID, 'w');
+  uart_putc_raw(UART_ID, (char)cap_chunk_len);
+  uart_write_blocking(UART_ID, cap_chunk, cap_chunk_len);
+  cap_chunk_len = 0;
+}
+
+// forward the captured write stream to the ESP32; call often
+static void capture_service(void)
+{
+  if (!capture_loaded)
+    return;
+  if (!dma_channel_is_busy(chan_cap)) // 4 GB transferred: re-arm (once in ~19 hours)
+  {
+    dma_channel_set_trans_count(chan_cap, 0xFFFFFFFF, true);
+  }
+  uint32_t head = (dma_hw->ch[chan_cap].write_addr - (uint32_t)cap_ring) & (CAP_RING_SIZE - 1);
+  if (head == cap_tail)
+    return;
+  if (!floppy_writable || latch_val(CSTIN))
+  {
+    cap_tail = head; // nothing to do with it, keep the ring drained
+    cap_in_frame = false;
+    return;
+  }
+  while (cap_tail != head)
+  {
+    uint8_t b = cap_ring[cap_tail];
+    cap_tail = (cap_tail + 1) & (CAP_RING_SIZE - 1);
+    if (!cap_in_frame)
+    {
+      if (b == 0)
+        continue;
+      cap_in_frame = true;
+      cap_zero_run = 0;
+    }
+    cap_chunk[cap_chunk_len++] = b;
+    if (cap_chunk_len == sizeof(cap_chunk))
+      cap_flush_chunk();
+    cap_zero_run = (b == 0) ? cap_zero_run + 1 : 0;
+    if (cap_zero_run >= 4) // 32 idle cells: the write ended
+    {
+      cap_flush_chunk();
+      uart_putc_raw(UART_ID, 'w');
+      uart_putc_raw(UART_ID, 0);
+      cap_in_frame = false;
+      printf("\nFloppy write forwarded");
+    }
   }
 }
 
 void switch_to_floppy()
 {
-  // commands
-  while (gpio_get(LSTRB));  
-  pio_sm_set_enabled(pioblk_read_only, SM_DCD_CMD, false); // stop the DCD command interpreter
-  pio_commands(pioblk_read_only, SM_FPY_CMD, pio_floppy_cmd_offset, MCI_CA0); // read phases starting on pin 8
+  // Don't swap command interpreters mid-strobe, but bound the wait: a hung Mac
+  // holding LSTRB high would otherwise stop the ESP32 UART being serviced.
+  absolute_time_t deadline = make_timeout_time_ms(10);
+  while (gpio_get(LSTRB) && !time_reached(deadline));
+  pio_sm_set_enabled(pioblk_read_only, SM_DCD_CMD, false);
+  pio_commands(pioblk_read_only, SM_FPY_CMD, pio_floppy_cmd_offset, MCI_CA0);
+  capture_start();
 }
 
 void switch_to_dcd()
 {
-  // commands
-  pio_sm_set_enabled(pioblk_read_only, SM_FPY_CMD, false); // stop the floppy command interpreter
-  pio_dcd_commands(pioblk_read_only, SM_DCD_CMD, pio_dcd_cmd_offset, MCI_CA0); // read phases starting on pin 8
+  pio_sm_set_enabled(pioblk_read_only, SM_FPY_CMD, false);
+  capture_stop();
+  pio_dcd_commands(pioblk_read_only, SM_DCD_CMD, pio_dcd_cmd_offset, MCI_CA0);
 }
 
 void set_num_dcd()
 {
-      // need to set number in DCD mux PIO and reset the machine
-      // pause the machine, change the instruction, move the PC, resume
+      // patch the mux's first instruction (set x, <number of DCDs>) and restart it
       pio_sm_set_enabled(pioblk_rw, SM_MUX, false);
       uint32_t save = hw_claim_lock();
       pioblk_rw->instr_mem[pio_mux_offset] = pio_encode_set(pio_x, num_dcd_drives) | pio_encode_sideset_opt(3, 0);
@@ -342,7 +524,6 @@ void setup()
     setup_default_uart();
     setup_esp_uart();
 
-    // merged setup
     current_track = 0;
     set_tach_freq(current_track, 0); // start TACH clock
     preset_latch();
@@ -354,27 +535,18 @@ void setup()
     */
     pio_floppy_cmd_offset = pio_add_program(pioblk_read_only, &commands_program);
     printf("\nLoaded Floppy cmd program at %d", pio_floppy_cmd_offset);
-    // pio_commands(pioblk_read_only, SM_FPY_CMD, pio_floppy_cmd_offset, MCI_CA0); // read phases starting on pin 8
     
     pio_dcd_cmd_offset = pio_add_program(pioblk_read_only, &dcd_commands_program);
     printf("\nLoaded DCD commands program at %d", pio_dcd_cmd_offset);
-    pio_dcd_commands(pioblk_read_only, SM_DCD_CMD, pio_dcd_cmd_offset, MCI_CA0); // read phases starting on pin 8
+    pio_dcd_commands(pioblk_read_only, SM_DCD_CMD, pio_dcd_cmd_offset, MCI_CA0);
 
     pio_read_offset = pio_add_program(pioblk_read_only, &dcd_read_program);
     printf("\nLoaded DCD read program at %d\n", pio_read_offset);
     pio_dcd_read(pioblk_read_only, SM_DCD_READ, pio_read_offset, MCI_WR);
 
-    /** 
-     * put the output SM's in PIO1: echo, dcd write, common latch
-     * 
-     * from Section 3.5.6.1 in RP2040 datasheet:
-     * For each GPIO, PIO collates the writes from all four state machines, 
-     * and applies the write from the highest-numbered state machine. 
-     * This occurs separately for output levels and output values — 
-     * it is possible for a state machine to change both the level and 
-     * direction of the same pin on the same cycle (e.g. via simultaneous
-     * SET and side-set), or for one state  machine to change a GPIO’s 
-     * direction while another changes that GPIO’s level.
+    /**
+     * Output SMs in PIO1: echo, dcd write, latch, mux. Where several drive one
+     * GPIO, the highest-numbered SM wins (RP2040 datasheet 3.5.6.1).
     */
     offset = pio_add_program(pioblk_rw, &latch_program);
     printf("\nLoaded latch program at %d\n", offset);
@@ -393,34 +565,34 @@ void setup()
  
     channel_config_set_read_increment(&cfg_latch_data,false);
     channel_config_set_write_increment(&cfg_latch_data,false);
-    channel_config_set_dreq(&cfg_latch_data, pio_get_dreq(pioblk_rw, SM_LATCH, true)); // mux PIO
+    channel_config_set_dreq(&cfg_latch_data, pio_get_dreq(pioblk_rw, SM_LATCH, true));
     channel_config_set_chain_to(&cfg_latch_data, chan_latch_addr);
     channel_config_set_transfer_data_size(&cfg_latch_data, DMA_SIZE_8);
     channel_config_set_irq_quiet(&cfg_latch_data, true);
     channel_config_set_enable(&cfg_latch_data, true);
     dma_channel_configure(
-        chan_latch_data,                          // Channel to be configured
-        &cfg_latch_data,                        // The configuration we just created
-        &pioblk_rw->txf[SM_LATCH],                   // The initial write address
-        latch_lut,                      // The initial read address
-        1,                                  // Number of transfers; in this case each is 1 byte.
-        false                               // do not Start immediately.      
+        chan_latch_data,
+        &cfg_latch_data,
+        &pioblk_rw->txf[SM_LATCH],
+        latch_lut,
+        1,
+        false
       );
 
     channel_config_set_read_increment(&cfg_latch_addr,false);
     channel_config_set_write_increment(&cfg_latch_addr,false);
-    channel_config_set_dreq(&cfg_latch_addr, pio_get_dreq(pioblk_rw, SM_LATCH, false)); // mux PIO
+    channel_config_set_dreq(&cfg_latch_addr, pio_get_dreq(pioblk_rw, SM_LATCH, false));
     channel_config_set_chain_to(&cfg_latch_addr, chan_latch_data);
     channel_config_set_transfer_data_size(&cfg_latch_addr, DMA_SIZE_32);
     channel_config_set_irq_quiet(&cfg_latch_addr, true);
     channel_config_set_enable(&cfg_latch_addr, true);
     dma_channel_configure(
-        chan_latch_addr,                          // Channel to be configured
-        &cfg_latch_addr,                        // The configuration we just created
-        &dma_channel_hw_addr(chan_latch_data)->read_addr,   // The initial write address
-        &pioblk_rw->rxf[SM_LATCH],            // The initial read address
-        1,                                  // Number of transfers; in this case each is 1 byte.
-        true                               // do not Start immediately.      
+        chan_latch_addr,
+        &cfg_latch_addr,
+        &dma_channel_hw_addr(chan_latch_data)->read_addr,
+        &pioblk_rw->rxf[SM_LATCH],
+        1,
+        true
       );
 
     offset = pio_add_program(pioblk_rw, &echo_program);
@@ -450,7 +622,6 @@ enum disk_mode_t {
 int main()
 {
   setup();
-  // switch_to_floppy();
   while (true)
   {
     esp_loop();
@@ -477,31 +648,72 @@ int main()
 
 void esp_loop()
 {
+  {
+    int ch = getchar_timeout_us(0); // USB console: 't' toggles the status trace dump
+    if (ch == 't')
+    {
+      trace_verbose = !trace_verbose;
+      printf("\nStatus trace dump %s", trace_verbose ? "ON" : "OFF");
+    }
+  }
   if (uart_is_readable(UART_ID))
   {
     c = uart_getc(UART_ID);
-    // handle comms from ESP32
     switch (c)
     {
     case 'h': // harddisk is mounted/unmounted
+      // bounded: a stray byte during an ESP32 reset must not hang us here
+      if (!uart_is_readable_within_us(UART_ID, 50 * 1000))
+      {
+        printf("\n'h' with no count byte - ignored");
+        c = 0;
+        break;
+      }
       num_dcd_drives = uart_getc(UART_ID);
+      if (num_dcd_drives > 4)
+        num_dcd_drives = 0;
       printf("\nNumber of DCD's mounted: %d", num_dcd_drives);
-      set_num_dcd(); // tell SM_MUX how many DCD's and restart it
-      c = 0; // need to clear c so not picked up by floppy loop although it would never respond to 'h'
+      set_num_dcd(); // tell SM_MUX how many DCDs and restart it
+      c = 0; // keep it from floppy_loop
       break;
     case 's':
-      // single sided disk is in the slot
+      // single sided disk: identify as a 400K drive (SIDES low). The 64K ROM
+      // Macs (128K/512K) only know that drive; the later ROMs boot a 400K
+      // disk from it too. An 800K disk switches us to an 800K drive.
       clr_latch(SINGLESIDE);
       clr_latch(CSTIN);
-      clr_latch(WRTPRT); // everythign is write protected for now
+      clr_latch(WRTPRT); // protected until the ESP32 says 'u'
+      floppy_writable = false;
+      set_latch(EJECT);  // "disk changed": high from insertion until the Mac clears it
       printf("\nSS disk mounted");
       break;
     case 'd':
-      // double sided disk
+      // double sided disk: 800K drive (SIDES high)
       set_latch(SINGLESIDE);
       clr_latch(CSTIN);
-      clr_latch(WRTPRT); // everythign is write protected for now
+      clr_latch(WRTPRT); // protected until the ESP32 says 'u'
+      floppy_writable = false;
+      set_latch(EJECT);  // "disk changed": high from insertion until the Mac clears it
       printf("\nDS disk mounted");
+      break;
+    case 'u': // the mounted disk may be written: report it unprotected
+      floppy_writable = true;
+      set_latch(WRTPRT);
+      printf("\nDisk writable");
+      break;
+    case 'l': // locked: write protected (MOOF, read-only mount, no disk)
+      floppy_writable = false;
+      clr_latch(WRTPRT);
+      break;
+    case 'r':
+      // disk removed on the ESP32 side (web UI eject) - behave as if the
+      // Mac had ejected it so the next mount is seen as a fresh insert
+      set_latch(CSTIN);
+      clr_latch(EJECT);
+      printf("\nFloppy removed by ESP32");
+      c = 0;
+      clr_latch(WRTPRT);
+      floppy_writable = false;
       break;
     default:
       break;
@@ -511,17 +723,19 @@ void esp_loop()
   if (!pio_sm_is_rx_fifo_empty(pioblk_rw, SM_MUX))
   {
     int m = pio_sm_get_blocking(pioblk_rw, SM_MUX);
-    // printf("m%dm",m);
-    if (m != 0)
+    // The mux pushes X every pass: 1..num_dcd_drives in DCD mode, but in floppy
+    // mode the last phase pattern, which the ESP32 would read as floppy
+    // commands (eject included), so it is not forwarded.
+    if (m >= 1 && m <= (int)num_dcd_drives)
     {
-      active_disk_number = num_dcd_drives + 'A' - m;
-      printf("%c", active_disk_number);
+      char sel = num_dcd_drives + 'A' - m;
+      if (sel != active_disk_number)
+        printf("%c", sel);
+      active_disk_number = sel;
       uart_putc_raw(UART_ID, active_disk_number);
     }
-    else
+    else if (m == 0)
     {
-      // if (!latch_val(CSTIN))
-      // pio_sm_put_blocking(pioblk_rw, SM_LATCH, get_latch()); // send the register word to the PIO
       if (disk_mode != FPY)
         disk_mode = TO_FPY;
     }
@@ -532,8 +746,7 @@ void floppy_loop()
 {
   static bool step_state = false;
 
-  // I settled on a flutter cycle period of 640 ms and a flutter amplitude of about 0.25%.
-  // tach ranges approx 400-600 Hz, so that's about 1.0-1.5 Hz. Call it 1 Hz.
+  // flutter: about 0.25%, toggled every 640 ms
   static char wobble = 1;
 
   if (gpio_get(ENABLE) && (num_dcd_drives > 0))
@@ -542,26 +755,18 @@ void floppy_loop()
     return;
   }
 
+  trace_sel();
+  capture_service();
+
   if (!pio_sm_is_rx_fifo_empty(pioblk_read_only, SM_FPY_CMD))
   {
     a = pio_sm_get_blocking(pioblk_read_only, SM_FPY_CMD);
-    // printf("%d",a);
+    trace_put(0x80 | (a & 0x0f));
     if (latch_val(CSTIN))
       return;
     switch (a)
     {
-      // !READY
-      // This status line is used to indicate that the host system can read the recorded data on the disk or write data to the disk.
-      // !READY is a zero when
-      //      the head position is settled on disired track,
-      //      motor is at the desired speed,
-      //      and a diskette is in the drive.
     case 0:
-      // !DIRTN
-      // This signal sets the direction of head motion.
-      // A zero sets direction toward the center of the disk and a one sets direction towards outer edge.
-      // When !ENBL is high !DIRTN is set to zero.
-      // Change of !DIRTN command is not allowed during head movement nor head settlying time.
       // set direction to increase track number
       clr_latch(DIRTN);
       break;
@@ -569,46 +774,63 @@ void floppy_loop()
       set_latch(DIRTN);
       break;
     case 1:
-      // !STEP
-      // At the falling edge of this signal the destination track counter is counted up or down depending on the !DIRTN level.
-      // After the destination counter in the drive received the falling edge of !STEP, the drive sets !STEP to high.
-      // step the head
+      // !READY is not set here: the ESP32 coalesces a burst of steps, and the ROM
+      // ejected after a long seek when !READY was still high past its settle time.
       clr_latch(STEP);
-      set_latch(READY);
       step_state = true;
+      settling = true; // !READY high until the ESP32 has the new track loaded ('S')
       break;
     case 2:
-      // !MOTORON
-      // When this signal is set to low, the disk motor is turned on.
-      // When !ENBL is high, /MOTORON is set to high.
-      // turn motor on
+      // A real drive holds !READY high for a few hundred ms of spin-up (MAME: two
+      // revolutions); the SE/30 ROM reads READY 74 ms after motor on and ejects
+      // an 800K disk if the drive already claims to be ready.
+      if (latch_val(MOTORON))
+      {
+        motor_on_time = time_us_64();
+        set_latch(READY);
+      }
       clr_latch(MOTORON);
-      set_latch(READY);
+      trace_put(0x80 | 2);
       break;
     case 6:
       // turn motor off
       set_latch(MOTORON);
       set_latch(READY);
+      motor_off_time = time_us_64();
+      trace_dump("motor off");
       break;
     case 7:
-      // EJECT
-      // At the rising edge of the LSTRB, EJECT is set to high and the ejection operation starts.
-      // EJECT is set to low at rising edge of !CSTIN or 2 sec maximum after rising edge of EJECT.
-      // When power is turned on, EJECT is set to low.
-      // eject
+      // The Mac ejects after a motor on / seek / motor off sequence; an eject out
+      // of the blue is the floating bus of a Mac powering off or on.
+      if (latch_val(MOTORON) && (time_us_64() - motor_off_time) > 2000000)
+      {
+        printf("\nSpurious eject ignored (motor never ran)");
+        return;
+      }
       set_latch(EJECT); // gets cleared when ESP responds with 'E'
       set_latch(READY);
+      trace_dump("eject");
       break;
+    case 12:
+      // CA2:1 CA1:0 CA0:0 SEL:1 strobe: clear the "disk changed" flag read at
+      // CA2:0 CA1:1 CA0:1 SEL:0 (index 3, the EJECT latch bit). The SE/30 ROM
+      // parks on that status line before booting and ejects a disk that is
+      // present but never showed up as inserted.
+      clr_latch(EJECT);
+      printf("\nDisk-changed flag cleared");
+      return;
+    case 3:  // end eject
+    case 9:  // MFM mode on
+    case 13: // GCR mode on
+      return; // nothing to do, and nothing for the ESP32 either
     default:
-      printf("\nUNKNOWN PHASE COMMAND");
-      break;
+      printf("\nUNKNOWN PHASE COMMAND %d", a);
+      return;
       }
     uart_putc_raw(UART_ID, (char)(a + '0'));
     }
 
-    // !STEP - a little state machine with !STEP required to make this work
-    // At the falling edge of this signal the destination track counter is counted up or down depending on the !DIRTN level.
-    // After the destination counter in the drive received the falling edge of !STEP, the drive sets !STEP to high.
+    // release !STEP on the pass after the step
     if (step_state)
     {
       set_latch(STEP);
@@ -618,14 +840,7 @@ void floppy_loop()
     if (c != 0)
     {
 
-    // !READY
-    // This status line is used to indicate that the host system can read the recorded data on the disk or write data to the disk.
-    // !READY is a zero when
-    //      the head position is settled on disired track,
-    //      motor is at the desired speed,
-    //      and a diskette is in the drive.
-
-    // to do: figure out when to clear !READY
+    trace_put(0x40 | ((c & 128) ? ('T' - 0x40) : (c - 0x40) & 0x3f));
     if (c & 128)
     {
       current_track = c & 127;
@@ -639,29 +854,55 @@ void floppy_loop()
       switch (c)
       {
       case 'E':
-        // EJECT
-        //  At the rising edge of the LSTRB, EJECT is set to high and the ejection operation starts.
-        //  EJECT is set to low at rising edge of !CSTIN or 2 sec maximum after rising edge of EJECT.
-        //  When power is turned on, EJECT is set to low.
           set_latch(CSTIN);
           clr_latch(EJECT);
+          clr_latch(WRTPRT); // no disk reads as protected
+          floppy_writable = false;
           printf("\nFloppy Ejected");
         break;
-      case 'S':             // step complete (data copied to RMT buffer on ESP32)
-          printf("\nStep sequence complete");
-          clr_latch(READY); // hack - really should not set READY low until the 3 criteria are met
+      case 'S':             // step complete: the ESP32 is streaming the new track
+          settling = false;
           break;
-      case 'M':             // motor on
-          printf("\nMotor is on");
-          clr_latch(READY); // hack - really should not set READY low until the 3 criteria are met
+      case 'M':             // motor on: ESP32 is streaming; READY follows the spin-up timer
           break;
       default:
           break;
       }
-      // printf("latch %04x", get_latch());
-      c = 0; // clear c because processed it and don't want infinite loop
+      c = 0; // consumed
     }
     // to do: read both enable lines and indicate which drive is active when sending single char to esp32
+
+  // !READY is low only when the motor is on and up to speed, a disk is in,
+  // and the head has settled (the ESP32 has loaded the track we stepped to).
+  {
+    bool spun_up = (time_us_64() - motor_on_time) > SPINUP_US;
+    if (!latch_val(MOTORON) && !latch_val(CSTIN) && spun_up && !settling)
+      clr_latch(READY);
+    else
+      set_latch(READY);
+  }
+
+  // "When !ENBL is high, !MOTORON is set to high": a deselected drive stops
+  // its motor, so a Mac reset always leads to a fresh spin-up. Debounced.
+  if (!latch_val(MOTORON))
+  {
+    if (gpio_get(ENABLE))
+    {
+      if (enable_high_since == 0)
+        enable_high_since = time_us_64();
+      else if (time_us_64() - enable_high_since > 1000)
+      {
+        set_latch(MOTORON);
+        set_latch(READY);
+        motor_off_time = time_us_64();
+        enable_high_since = 0;
+        uart_putc_raw(UART_ID, '6'); // tell the ESP32 the motor stopped
+        printf("\nMotor off: drive deselected");
+      }
+    }
+    else
+      enable_high_since = 0;
+  }
 
   if ((time_us_64() - last_time) > 640*1000)
     {
@@ -680,8 +921,62 @@ struct dcd_triad {
 
 bool host = false;
 
-// forward declarations
 void dcd_process(uint8_t nrx, uint8_t ntx);
+
+
+/**
+ * On a timeout or protocol mismatch dcd_timeout is set, the command bails out
+ * and dcd_recover() returns the state machines to idle.
+ */
+static bool dcd_timeout = false;
+
+static uint32_t dcd_get(PIO pio, uint sm, uint32_t timeout_ms)
+{
+  absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+  while (pio_sm_is_rx_fifo_empty(pio, sm))
+  {
+    if (time_reached(deadline))
+    {
+      if (!dcd_timeout)
+        printf("\nDCD: timeout waiting for the Mac (sm %u)", sm);
+      dcd_timeout = true;
+      return 0xFFFFFFFF;
+    }
+  }
+  return pio_sm_get(pio, sm);
+}
+
+#define DCD_EXPECT(cond) do { if (!(cond)) { \
+    if (!dcd_timeout) printf("\nDCD: protocol mismatch: %s", #cond); \
+    dcd_timeout = true; } } while (0)
+
+static bool wait_pin_low(uint pin, uint32_t timeout_ms)
+{
+  absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+  while (gpio_get(pin))
+    if (time_reached(deadline)) { dcd_timeout = true; return false; }
+  return true;
+}
+
+static void wait_tx_empty(PIO pio, uint sm, uint32_t timeout_ms)
+{
+  absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+  while (!pio_sm_is_tx_fifo_empty(pio, sm))
+    if (time_reached(deadline)) { dcd_timeout = true; return; }
+}
+
+static void dcd_recover()
+{
+  printf("\nDCD: recovering to idle");
+  dcd_deassert_hshk();
+  pio_sm_set_enabled(pioblk_rw, SM_DCD_WRITE, false);
+  pio_sm_set_enabled(pioblk_rw, SM_LATCH, true);
+  pio_sm_set_enabled(pioblk_read_only, SM_DCD_READ, false);
+  pio_sm_clear_fifos(pioblk_read_only, SM_DCD_READ);
+  pio_sm_clear_fifos(pioblk_read_only, SM_DCD_CMD);
+  host = false;
+  dcd_timeout = false;
+}
 
 void dcd_loop()
 {
@@ -691,59 +986,37 @@ void dcd_loop()
     return;
   }
 
-  // if (!pio_sm_is_rx_fifo_empty(pioblk_rw, SM_MUX))
-  // {
-  //   int m = pio_sm_get_blocking(pioblk_rw, SM_MUX);
-  //   // printf("m%dm",m);
-  //   if (m != 0)
-  //   {
-  //     active_disk_number = num_dcd_drives + 'A' - m;
-  //     printf("%c", active_disk_number);
-  //     uart_putc_raw(UART_ID, active_disk_number);
-  //   }
-  //   else
-  //   {
-  //     // if (!latch_val(CSTIN))
-  //     // pio_sm_put_blocking(pioblk_rw, SM_LATCH, get_latch()); // send the register word to the PIO 
-  //     disk_mode = TO_FPY;
-  //     return;
-  //   }
-  // }
 
   if (!pio_sm_is_rx_fifo_empty(pioblk_read_only, SM_DCD_CMD))
   {
     olda = a;
-    a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
+    a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
     switch (a)
     {
       case 0: 
         host = true;
         break;
-      case 1: // for now receiving a command
+      case 1: // receiving a command
         host = true;
-        // The Macintosh's data transfer begins with three bytes which are not encoded using the 7-to-8 encoding. 
-        // The first is an 0xAA "sync" byte. 
-        // The second indicates the number of 7-to-8-encoded groups contained in the transfer to follow, plus 0x80 (because the MSB must be set). 
-        // The third indicates the number of 7-to-8-encoded groups that the Macintosh expects to receive in response, plus 0x80. 
-        // These three bytes are followed by 7-to-8-encoded groups, the number of which was indicated by the second byte.
-        cmd.sync = pio_sm_get_blocking(pioblk_read_only, SM_DCD_READ);
-        assert(cmd.sync == 0xaa);
-        cmd.num_rx = pio_sm_get_blocking(pioblk_read_only, SM_DCD_READ);
-        cmd.num_tx = pio_sm_get_blocking(pioblk_read_only, SM_DCD_READ);
+        // Three unencoded bytes start a transfer: 0xAA sync, then 0x80 + the number
+        // of 7-to-8 groups to follow, then 0x80 + the number of groups expected back.
+        cmd.sync = dcd_get(pioblk_read_only, SM_DCD_READ, 1000);
+        DCD_EXPECT(cmd.sync == 0xaa);
+        cmd.num_rx = dcd_get(pioblk_read_only, SM_DCD_READ, 1000);
+        cmd.num_tx = dcd_get(pioblk_read_only, SM_DCD_READ, 1000);
         dcd_process(cmd.num_rx & 0x7f, cmd.num_tx & 0x7f);
         break;
     case 2:
       host = false;
       // idle
-      // if (olda == 6)
-      // {
-      //   dcd_assert_hshk();
-      // }
       break;
-    case 3: // handshake
+    case 3: // handshake: the Mac asserted HOST and is watching !HSHK on RD
       host = true;
-      //  printf("\nHandshake\n");
-      if (olda == 2)
+      // The System driver arrives here from the idle state 2, but the ROM's
+      // boot-time probe comes straight from state 7 (device detection), so
+      // answer the handshake whatever the previous state was; otherwise the
+      // ROM decides there is no HD20 and shows the "?" disk.
+      if (olda != 3)
       {
         pio_dcd_read(pioblk_read_only, SM_DCD_READ, pio_read_offset, MCI_WR); // re-init
         pio_sm_set_enabled(pioblk_read_only, SM_DCD_READ, true);
@@ -763,9 +1036,12 @@ void dcd_loop()
       break;
     }
     printf("%c", a + '0');
+    if (dcd_timeout)
+      dcd_recover();
   }
 
 }
+
 
 uint8_t payload[539];
 
@@ -777,20 +1053,18 @@ inline static void send_byte(uint8_t c)
 void handshake_before_send()
 {
     dcd_assert_hshk();
-    a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-  assert(a==3); // now back to idle and awaiting DCD response
-    a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-  assert(a==1); // now back to idle and awaiting DCD response
-  // to do: handshaking error recovery -
-  // case 1: TNFS seek timeout and abort - need to capture on LogAn to see what's going on
+    a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+  DCD_EXPECT(a==3);
+    a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+  DCD_EXPECT(a==1);
 }
 
 void handshake_after_send()
 {
-  a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-  assert(a==3);
-  a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-  assert(a==2); // now back to idle and awaiting DCD response
+  a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+  DCD_EXPECT(a==3);
+  a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+  DCD_EXPECT(a==2); // now back to idle and awaiting DCD response
 }
 
 
@@ -798,45 +1072,42 @@ void send_packet(uint8_t ntx)
 {
 
   handshake_before_send();
+  if (dcd_timeout)
+    return;
 
   // send the response packet encoding along the way
   pio_sm_set_enabled(pioblk_rw, SM_LATCH, false);
   pio_dcd_write(pioblk_rw, SM_DCD_WRITE, pio_write_offset, LATCH_OUT);
   pio_sm_set_enabled(pioblk_rw, SM_DCD_WRITE, true);
   send_byte(0xaa);
-  // send_byte(ntx | 0x80); - NOT SENT - OOPS
+  // no group-count byte in the reply
   uint8_t *p = payload;
-  for (int i=0; i<ntx; i++)
+  for (int i=0; i<ntx && !dcd_timeout; i++)
   {
     // first check for holdoff
-    while (!pio_sm_is_tx_fifo_empty(pioblk_rw, SM_DCD_WRITE))
-      ;
+    wait_tx_empty(pioblk_rw, SM_DCD_WRITE, 200);
     if (!pio_sm_is_rx_fifo_empty(pioblk_read_only, SM_DCD_CMD))
     {
-      a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-      assert(a == 0);
-      a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-      assert(a == 1);
+      a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+      DCD_EXPECT(a == 0);
+      a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+      DCD_EXPECT(a == 1);
       send_byte(0xaa);
       }
     uint8_t lsb = 0;
     for (int j = 0; j < 7; j++)
     {
-      // lsb <<= 1;
       lsb |= ((*p) & 0x01) << j;
       send_byte(((*p) >> 1) | 0x80);
       p++;
     }
     send_byte(lsb | 0x80); 
   }
-  // printf("\nsent %d\n",ct);
-  // send_byte(0xff); // send_byte(0x80);
   send_byte(0x00); // dummy data for a pause to allow the last byte to send 
-  while (!pio_sm_is_tx_fifo_empty(pioblk_rw, SM_DCD_WRITE))
-    ;
+  wait_tx_empty(pioblk_rw, SM_DCD_WRITE, 200);
   
   dcd_deassert_hshk();
-  pio_sm_set_enabled(pioblk_rw, SM_DCD_WRITE, false); // re-aquire the READ line for the LATCH function
+  pio_sm_set_enabled(pioblk_rw, SM_DCD_WRITE, false); // reacquire the RD line for the LATCH function
   pio_sm_set_enabled(pioblk_rw, SM_LATCH, true);
 
   handshake_after_send();
@@ -878,24 +1149,18 @@ void dcd_read(uint8_t ntx)
   value at offset 1 in the command and ending at 0x01.
   */
 
-//  printf("\nRead Command: ");
-//   for (int i=0; i<7; i++)
-//     printf("%02x ",payload[i]);
-//   while(1);
 
   
   uint8_t num_sectors = payload[1];
   uint32_t sector = (payload[2] << 16) + (payload[3] << 8) + payload[4];
-  // uint32_t sector_offset = ((uint32_t)payload[2] << 16) + ((uint32_t)payload[3] << 8) + (uint32_t)payload[4];
   printf("read %d sectors\n", num_sectors);
 
-  // clear out UART buffer cause there was a residual byte
+  // drop a residual byte
   while(uart_is_readable(UART_ID))
     uart_getc(UART_ID);
 
-  for (uint8_t i=0; i<num_sectors; i++)
+  for (uint8_t i=0; i<num_sectors && !dcd_timeout; i++)
   {
-    // printf("sending sector %06x in %d groups\n", sector, ntx);
     
     uart_putc_raw(UART_ID, 'R');
     uart_putc_raw(UART_ID, (sector >> 16) & 0xff);
@@ -907,7 +1172,7 @@ void dcd_read(uint8_t ntx)
     payload[0] = 0x80;
     payload[1] = num_sectors-i;
 
-    uart_read_blocking(UART_ID, &payload[26], 512);
+    esp_read_timeout(&payload[26], 512, 2000);
     for (int x=0; x<16; x++)
     {
       printf("%02x ", payload[26+x]);
@@ -962,10 +1227,6 @@ OR
 
   */
 
-  //  printf("\nRead Command: ");
-  //   for (int i=0; i<7; i++)
-  //     printf("%02x ",payload[i]);
-  //   while(1);
 
   uint8_t num_sectors = payload[1];
   static uint32_t sector = 0;
@@ -979,13 +1240,11 @@ OR
     printf("write %06x sectors\n", sector);
   }
 
-  ///  TODO FROM HERE CHANGE FROM READ TO WRITE
 
-  // clear out UART buffer cause there was a residual byte
+  // drop a residual byte
   while(uart_is_readable(UART_ID))
     uart_getc(UART_ID);
 
-  // printf("writing sector %06x in %d groups\n", sector, ntx);
 
   uart_putc_raw(UART_ID, 'W');
   uart_putc_raw(UART_ID, (sector >> 16) & 0xff);
@@ -993,16 +1252,11 @@ OR
   uart_putc_raw(UART_ID, sector & 0xff);
   sector++;
   uart_write_blocking(UART_ID, &payload[26], 512);
-  // for (int x=0; x<512; x++)
-  // {
-  //   printf("%02x ", payload[26+x]);
-  // }
-  while (!uart_is_readable(UART_ID))
-    ;
+  if (!uart_is_readable_within_us(UART_ID, 2000 * 1000))
+    printf("\nESP32 write ack timeout");
   c = uart_getc(UART_ID);
   if (c=='e')
     printf("\nMac WROTE TO READONLY DISK!\n");
-  // assert(c=='w'); // error handling?
   // response packet
   memset(payload, 0, sizeof(payload));
   payload[0] = (!verf) ? 0x81 : 0x82;
@@ -1037,17 +1291,16 @@ void dcd_status(uint8_t ntx)
 
   */
   printf("status\n");
-  // memcpy(payload,s,sizeof(s));
   memset(payload, 0, sizeof(payload));
   payload[0] = 0x83;
   
-  // clear out UART buffer cause there was a residual byte
+  // drop a residual byte
   while (uart_is_readable(UART_ID))
     uart_getc(UART_ID);
 
   uart_putc_raw(UART_ID, 'T');
 
-  uart_read_blocking(UART_ID, &payload[6], 336);
+  esp_read_timeout(&payload[6], 336, 2000);
 
   for (int x = 0; x < 16; x++)
   {
@@ -1084,7 +1337,6 @@ void dcd_id(uint8_t ntx)
     48	Checksum
   */
   printf("id\n");
-  // memcpy(payload,s,sizeof(s));
   memset(payload, 0, sizeof(payload));
   payload[0] = 0x84;
   strcpy("FujiNet DCD", &payload[6]);
@@ -1103,37 +1355,15 @@ void dcd_id(uint8_t ntx)
   compute_checksum(48);
 
   send_packet(ntx);
-  // simulate_packet(ntx);
-  // assert(false);
 }
 
-// void dcd_unknown(uint8_t ntx)
-// {
-//   /*
-//   DCD Device:
-//     Offset	Value	Sample Value from HD20
-//     0	0x83	
-//     1	0x00	
-//     2-5	Status	
-//     6 checksum
-//   */
-//   printf("sending0x22 ");
-//   memset(payload, 0, sizeof(payload));
-//   payload[0] = 0x80 | 0x22;
-//   compute_checksum(6);
-//   assert(ntx==1);
-
-//   send_packet(ntx);
-//   // simulate_packet(ntx);
-//   // assert(false);
-// }
 
 void dcd_format(uint8_t ntx)
 {
   /*
   DCD Device:
     Offset	Value	Sample Value from HD20
-    0	0x83	
+    0	0x99
     1	0x00	
     2-5	Status	
     6 checksum
@@ -1141,12 +1371,10 @@ void dcd_format(uint8_t ntx)
   memset(payload, 0, sizeof(payload));
   payload[0] = 0x80 + 0x19;
   compute_checksum(6);
-  assert(ntx==1);
+  DCD_EXPECT(ntx==1);
   printf("format\n");
 
   send_packet(ntx);
-  // simulate_packet(ntx);
-  // assert(false);
 }
 
 void dcd_verify(uint8_t ntx)
@@ -1169,64 +1397,53 @@ void dcd_verify(uint8_t ntx)
   memset(payload, 0, sizeof(payload));
   payload[0] = 0x80 + 0x1a;
   compute_checksum(6);
-  assert(ntx==1);
+  DCD_EXPECT(ntx==1);
   printf("verify format\n");
 
   send_packet(ntx);
-  // simulate_packet(ntx);
-  // assert(false);
 }
 
 void dcd_process(uint8_t nrx, uint8_t ntx)
 {
-  // printf("\n\nEncoded data: aa %02x %02x ",nrx | 0x80, ntx | 0x80);
   uint8_t *p = payload;
   for (int i=0; i < nrx; i++)
   {
     // check for HOLDOFF, then handshake and wait for sync, then cont loop
     if (!pio_sm_is_rx_fifo_empty(pioblk_read_only, SM_DCD_CMD))
     {
-      a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-      assert(a==0);
-      while (gpio_get(MCI_WR))
-        ; // WR needs to return to 0 (first sign of resume)
-      a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-      assert(a==1); // resuming!
+      a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+      DCD_EXPECT(a==0);
+      wait_pin_low(MCI_WR, 1000); // WR needs to return to 0 (first sign of resume)
+      a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+      DCD_EXPECT(a==1); // resuming!
       uint8_t b = 0;
-      while (b!=0xaa)
-        b = pio_sm_get_blocking(pioblk_read_only, SM_DCD_READ);
-      assert(b==0xaa); // should be a sync byte
+      while (b!=0xaa && !dcd_timeout)
+        b = dcd_get(pioblk_read_only, SM_DCD_READ, 1000);
+      DCD_EXPECT(b==0xaa); // should be a sync byte
     }
-    uint8_t lsb = pio_sm_get_blocking(pioblk_read_only, SM_DCD_READ);
-    // printf("%02x ",lsb);
+    if (dcd_timeout)
+      break;
+    uint8_t lsb = dcd_get(pioblk_read_only, SM_DCD_READ, 1000);
     for (int j=0; j < 7; j++)
     {
-      uint8_t b = pio_sm_get_blocking(pioblk_read_only, SM_DCD_READ);
-      // printf("%02x ", b);
+      uint8_t b = dcd_get(pioblk_read_only, SM_DCD_READ, 1000);
        *p = (b<<1) | (lsb & 0x01);
        lsb >>= 1;
        p++;
     }
   }
   pio_sm_set_enabled(pioblk_read_only, SM_DCD_READ, false); // stop the read state machine
-  //
   // handshake
-  //
-  while (gpio_get(MCI_WR)); // WR needs to return to 0 (at least from a status command at boot)
-  a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-  assert(a==3);
-  //busy_wait_us_32(10);
+  wait_pin_low(MCI_WR, 1000); // WR needs to return to 0 (at least from a status command at boot)
+  a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+  DCD_EXPECT(a==3);
   dcd_deassert_hshk();
-  a = pio_sm_get_blocking(pioblk_read_only, SM_DCD_CMD);
-  assert(a==2); // now back to idle and awaiting DCD response
-  // busy_wait_us_32(3000);
-  // dcd_assert_hshk();
-  //   a = pio_sm_get_blocking(pio_dcd, SM_DCD_CMD);
-  // assert(a==3); // now back to idle and awaiting DCD response
-  //   a = pio_sm_get_blocking(pio_dcd, SM_DCD_CMD);
-  // assert(a==1); // now back to idle and awaiting DCD response
+  a = dcd_get(pioblk_read_only, SM_DCD_CMD, 1000);
+  DCD_EXPECT(a==2); // now back to idle and awaiting DCD response
 
-  // //
+  if (dcd_timeout)
+    return;
+
   printf("\nPayload: ");
   for (uint8_t*ptr=payload; ptr<p; ptr++)
   {
@@ -1234,18 +1451,11 @@ void dcd_process(uint8_t nrx, uint8_t ntx)
   }
   printf("\n");
 
-  // simulate_receive_packet(nrx, ntx);
-  // assert(false);
 
   switch (payload[0])
   {
   case 0x00:
     // read sectors
-    // the boot read command is: aa 81 84 c1 81 c0 c1 80 80 80 fd
-    // decoded: 00 82 00 00 00 00 7e
-    // 0x82+0x7e=0x100 - check
-    // going to read 0x82 (130) sectors
-    // but it only asked for 4 groups back - hmmmmm 
     dcd_read(ntx);
     break;
   case 0x01:
@@ -1258,12 +1468,7 @@ void dcd_process(uint8_t nrx, uint8_t ntx)
     break;
   case 0x03:
     // status
-    // during boot sequence:
-    // Received Command Sequence: aa 81 b1 c1 81 80 80 80 80 80 fe
-    // aa - sync
-    // 81 - will send 1 x 7-to-8 group
-    // b1 - want 0x31 (49) groups: 49*7 = 343 bytes
-    // The 7-to-8 group should decode to 03 00 00 00 00 00 FD
+    // b1: the Mac wants 0x31 (49) groups = 343 bytes back
     dcd_status(ntx);
     break;
   case 0x04:
